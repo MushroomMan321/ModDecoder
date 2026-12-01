@@ -1,0 +1,29 @@
+# app: local settings, secrets, scratch
+app/settings.json
+app/api_key.txt
+api_key.txt
+app/work/
+__pycache__/
+*.pyc
+
+# mod: Gradle and build outputs
+mod/.gradle/
+mod/build/
+mod/run/
+mod/runs/
+mod/repo/
+mod/out/
+mod/bin/
+mod/src/generated/**/.cache/
+!mod/gradle/wrapper/gradle-wrapper.jar
+
+# IDEs
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store

@@ -1,0 +1,24 @@
+{
+ "title": "Turbine 5x5x6: 8,730 RF/t",
+ "spoken": "Turbine checklist. A 5 by 5 by 6 turbine takes all 970 millibuckets of steam a tick and makes about 8,730 RF a tick, three times what the reactor makes now",
+ "names": ["turbine", "reactor turbine", "steam turbine", "colossal turbine", "turbine build"],
+ "source": "ModDecoder 2026-11-29. Reactor read from the Evo 2 save (quantum cube, controller 17 66 31): 7x5x7, 5 rod columns x 3 = 15 rods, air inside, uranium. Site reactor model (Evo 2 preset): 2,906 RF/t now; on water 247 mB/t water -> 970 mB/t steam. Site turbine model: 5x5x6, one shaft, 2 rod layers x 4 blades = 8 blades (1,200 mB/t cap), 9 gold blocks = 100% coil -> 8,730 RF/t at 970 mB/t. Recipes from colossal_reactors-2.6.0.1.1 jar + pack datapack. Stainless 140 = 124 casings + 2 rods + 4 rod controller + 6 controller + 4 blades; graphite 160 = 155 casings + 5 for 4 reactor casings; tough alloy 9 = 1 rods + 4 rod controller + 4 reactor casings. Pipez fluid: improved 500, advanced 2,000 mB/t (config/pipez-server.toml). Counters: only items you still carry at the end of a step (crafted parts are counted as what's left after the later crafts use some).",
+ "items": [
+  {"text": "Get 140 stainless steel ingots", "need": {"colossal_reactors:stainless_steel_ingot": 140}},
+  {"text": "Get 160 graphite ingots", "need": {"colossal_reactors:graphite_ingot": 160}},
+  {"text": "Get 9 tough alloy ingots", "need": {"colossal_reactors:tough_alloy_ingot": 9}},
+  {"text": "Get 9 gold blocks", "need": {"minecraft:gold_block": 9}},
+  {"text": "Craft 122 turbine casings", "need": {"colossal_reactors:turbine_casing": 122}},
+  {"text": "Craft 3 rods, then the rod controller", "need": {"colossal_reactors:turbine_rod_controller": 1}},
+  {"text": "Craft the turbine controller", "need": {"colossal_reactors:turbine_controller": 1}},
+  {"text": "Craft blades (one craft makes 16)", "need": {"colossal_reactors:turbine_blade": 8}},
+  {"text": "Craft 2 turbine resource ports", "need": {"colossal_reactors:turbine_resource_port": 2}},
+  {"text": "Craft 1 turbine power port", "need": {"colossal_reactors:turbine_power_port": 1}},
+  {"text": "Craft 2 reactor resource ports", "need": {"colossal_reactors:resource_port": 2}},
+  {"text": "Floor, walls, 2 rod layers of 4 blades"},
+  {"text": "Rod controller up, 9 gold blocks, roof"},
+  {"text": "Ports in the walls, controller outside"},
+  {"text": "Reactor ports in; steam pipe Advanced"},
+  {"text": "Spare water to a Trash Can; move cable"}
+ ]
+}

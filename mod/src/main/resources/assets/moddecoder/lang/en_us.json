@@ -1,0 +1,11 @@
+{
+  "key.category.moddecoder.main": "ModDecoder",
+  "key.moddecoder.push_to_talk": "Push to talk",
+  "moddecoder.configuration.title": "ModDecoder Settings",
+  "moddecoder.configuration.section.moddecoder.client.toml": "ModDecoder Settings",
+  "moddecoder.configuration.section.moddecoder.client.toml.title": "ModDecoder Settings",
+  "moddecoder.configuration.appUrl": "App address",
+  "moddecoder.configuration.appUrl.tooltip": "WebSocket address of the ModDecoder app (default ws://127.0.0.1:8771).",
+  "moddecoder.configuration.reconnectSeconds": "Reconnect every (seconds)",
+  "moddecoder.configuration.boxWidthPercent": "Answer box max width (% of screen)"
+}

@@ -1,0 +1,10 @@
+# pip install -r requirements.txt   (Windows; Python 3.11+)
+anthropic        # Claude API backend (the "cli" backend uses the claude CLI instead)
+faster-whisper   # speech to text, on the CPU
+sounddevice      # mic in, voice out
+numpy            # audio buffers
+soundfile        # decodes the Edge voice audio
+edge-tts         # the voice
+pillow           # screenshots (PIL.ImageGrab)
+pywin32          # finds the Minecraft window (win32gui, win32api)
+websockets>=13   # the ModDecoder mod link (asyncio API)

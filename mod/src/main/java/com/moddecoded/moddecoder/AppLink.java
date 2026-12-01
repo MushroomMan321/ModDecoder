@@ -1,0 +1,218 @@
+package com.moddecoded.moddecoder;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import net.minecraft.SharedConstants;
+import net.neoforged.fml.ModList;
+import net.neoforged.neoforgespi.language.IModInfo;
+
+/**
+ * WebSocket client to the ModDecoder app (java.net.http, nothing shaded). Connects in the background, retries
+ * quietly every few seconds while the app isn't running, and never blocks the game thread.
+ *
+ * <p>Out: {"type":"hello","mc":...,"mods":[...]} on connect, {"type":"ptt","down":true|false}.
+ * In: {"type":"assist","state":"listening"|"thinking"|"answer"|"hide","q":...,"a":...}; other types are ignored.
+ */
+final class AppLink {
+    static final AppLink INSTANCE = new AppLink();
+
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "ModDecoder app link");
+        t.setDaemon(true);
+        return t;
+    });
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+
+    private volatile WebSocket socket;      // open connection, or null
+    private boolean connecting;             // guarded by this
+    private boolean started;                // guarded by this
+    private int failures;                   // guarded by this; only the first failure in a row is logged
+    private CompletableFuture<WebSocket> sendChain = CompletableFuture.completedFuture(null); // guarded by this
+
+    private AppLink() {}
+
+    synchronized void start() {
+        if (started) {
+            return;
+        }
+        started = true;
+        scheduler.execute(this::tryConnect);
+    }
+
+    boolean isConnected() {
+        WebSocket ws = socket;
+        return ws != null && !ws.isOutputClosed() && !ws.isInputClosed();
+    }
+
+    /** Drops the connection; the next attempt uses the (possibly changed) URL from the config. */
+    void reconnect() {
+        WebSocket ws = socket;
+        if (ws != null) {
+            ws.abort(); // abort() doesn't call the listener, so clean up here
+            onClosed(ws);
+        }
+    }
+
+    void sendPtt(boolean down) {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "ptt");
+        o.addProperty("down", down);
+        send(o);
+    }
+
+    private synchronized void send(JsonObject message) {
+        WebSocket ws = socket;
+        if (ws == null) {
+            return;
+        }
+        String text = message.toString();
+        // java.net.http allows one outstanding send at a time: chain them.
+        sendChain = sendChain
+                .handle((ok, err) -> null)
+                .thenCompose(ignored -> ws.sendText(text, true))
+                .exceptionally(err -> null);
+    }
+
+    private void tryConnect() {
+        synchronized (this) {
+            if (connecting || socket != null) {
+                return;
+            }
+            connecting = true;
+        }
+        URI uri;
+        try {
+            uri = URI.create(ModDecoderConfig.appUrl());
+        } catch (IllegalArgumentException e) {
+            ModDecoder.LOGGER.warn("ModDecoder: bad appUrl in the config: {}", e.getMessage());
+            connectFailed();
+            return;
+        }
+        http.newWebSocketBuilder()
+                .connectTimeout(Duration.ofSeconds(2))
+                .buildAsync(uri, new Listener())
+                .whenComplete((ws, err) -> {
+                    if (err != null) {
+                        connectFailed();
+                    }
+                });
+    }
+
+    private void connectFailed() {
+        synchronized (this) {
+            connecting = false;
+            if (failures++ == 0) {
+                ModDecoder.LOGGER.info("ModDecoder: app not reachable at {}; retrying quietly",
+                        ModDecoderConfig.appUrl());
+            }
+        }
+        scheduleRetry();
+    }
+
+    private void scheduleRetry() {
+        scheduler.schedule(this::tryConnect, ModDecoderConfig.reconnectSeconds(), TimeUnit.SECONDS);
+    }
+
+    private void onOpened(WebSocket ws) {
+        synchronized (this) {
+            socket = ws;
+            connecting = false;
+            failures = 0;
+            sendChain = CompletableFuture.completedFuture(null);
+        }
+        ModDecoder.LOGGER.info("ModDecoder: connected to the app at {}", ModDecoderConfig.appUrl());
+        send(hello());
+    }
+
+    private void onClosed(WebSocket ws) {
+        synchronized (this) {
+            if (socket != ws) {
+                return; // already handled (onError and onClose can both fire)
+            }
+            socket = null;
+            connecting = false;
+        }
+        ModDecoder.LOGGER.info("ModDecoder: disconnected from the app");
+        AnswerBox.hide();
+        scheduleRetry();
+    }
+
+    private static JsonObject hello() {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "hello");
+        o.addProperty("mc", SharedConstants.getCurrentVersion().name());
+        JsonArray mods = new JsonArray();
+        for (IModInfo info : ModList.get().getMods()) {
+            mods.add(info.getDisplayName());
+        }
+        o.add("mods", mods);
+        return o;
+    }
+
+    private static void handle(String text) {
+        JsonObject o;
+        try {
+            JsonElement e = JsonParser.parseString(text);
+            if (!e.isJsonObject()) {
+                return;
+            }
+            o = e.getAsJsonObject();
+        } catch (RuntimeException e) {
+            ModDecoder.LOGGER.debug("ModDecoder: ignoring a message that isn't JSON", e);
+            return;
+        }
+        if ("assist".equals(str(o, "type"))) {
+            AnswerBox.update(str(o, "state"), str(o, "q"), str(o, "a"));
+        }
+    }
+
+    private static String str(JsonObject o, String key) {
+        JsonElement e = o.get(key);
+        return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+    }
+
+    private final class Listener implements WebSocket.Listener {
+        private final StringBuilder partial = new StringBuilder();
+
+        @Override
+        public void onOpen(WebSocket ws) {
+            onOpened(ws);
+            ws.request(1);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
+            partial.append(data);
+            if (last) {
+                String text = partial.toString();
+                partial.setLength(0);
+                handle(text);
+            }
+            ws.request(1);
+            return null;
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
+            onClosed(ws);
+            return null;
+        }
+
+        @Override
+        public void onError(WebSocket ws, Throwable error) {
+            ModDecoder.LOGGER.debug("ModDecoder: app connection error", error);
+            onClosed(ws);
+        }
+    }
+}

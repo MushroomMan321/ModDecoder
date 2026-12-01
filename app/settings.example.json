@@ -1,0 +1,31 @@
+{
+  "hotkeys": [
+    "HOME"
+  ],
+  "pack": "",
+  "backend": "auto",
+  "model": "claude-opus-5-5",
+  "effort": "low",
+  "whisper_model": "small.en",
+  "live_transcript": true,
+  "live_every": 0.7,
+  "live_whisper_model": "base.en",
+  "voice": "en-US-EmmaMultilingualNeural",
+  "mic": "",
+  "speaker": "",
+  "overlay": "http://127.0.0.1:8770/assist",
+  "mod_ws": "127.0.0.1:8771",
+  "history": 6,
+  "context_files": [
+    "context/*.md"
+  ],
+  "world_ssh": "",
+  "world_rcon": "",
+  "player": "",
+  "recipes_export_dir": "",
+  "checklist_poll": 4,
+  "ae2_drives": [],
+  "ae2_dim": "minecraft:overworld",
+  "ae2_poll": 15,
+  "checklist_speak": true
+}

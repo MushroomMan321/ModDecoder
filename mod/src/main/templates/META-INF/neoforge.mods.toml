@@ -1,0 +1,27 @@
+license="${mod_license}"
+
+[[mods]]
+modId="${mod_id}"
+version="${mod_version}"
+displayName="${mod_name}"
+authors="MushroomMan321"
+description='''
+The in-game half of the ModDecoder voice co-pilot. Client only.
+Connects to the ModDecoder app on this PC (ws://127.0.0.1:8771 by default), adds a push-to-talk key
+(Controls > ModDecoder, default Home) and draws the co-pilot's answer box on the HUD.
+Not needed on servers.
+'''
+
+[[dependencies.${mod_id}]]
+    modId="neoforge"
+    type="required"
+    versionRange="[${neo_version},)"
+    ordering="NONE"
+    side="CLIENT"
+
+[[dependencies.${mod_id}]]
+    modId="minecraft"
+    type="required"
+    versionRange="${minecraft_version_range}"
+    ordering="NONE"
+    side="CLIENT"

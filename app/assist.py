@@ -1,0 +1,1053 @@
+"""ModDecoder app: the voice co-pilot. Hold a key, ask out loud, get a spoken answer about what is on your screen.
+
+Hold the push-to-talk key (default: Home), ask your question, let go. The key is either the global Windows hotkey
+polled here ("hotkeys" in settings.json) or the ModDecoder mod's own keybind (Controls > ModDecoder), which the mod
+sends over its WebSocket connection (ws://127.0.0.1:8771, "mod_ws" in settings.json). Both take the same path.
+It then:
+  1. grabs a screenshot of the Minecraft window (never takes focus, reads the screen only) plus a sharp
+     close-up around the mouse / crosshair, and asks the server what you're looking at (/mdlook from
+     kubejs/md_look.js: the block, its data, and the AE2 network's controller, power, channels, CPUs and
+     offline devices). The lookup is skipped when you're not on that server.
+  2. turns your question into text on this PC (faster-whisper, CPU)
+  3. asks Claude with the screenshot, the pack name, the notes in context/*.md and the last few questions
+  4. reads the answer in your headset (Edge voice) and shows it in the answer box: drawn in game by the ModDecoder
+     mod when it is connected, and/or POSTed to an external overlay ("overlay" in settings.json) when one is running
+
+A quick tap of the key (shorter than half a second) while it is talking stops the voice.
+Checklists (checklist.py): "make a checklist for building a turbine" puts the steps on screen; "check off the
+casings" / "tick off step three" / "hide the checklist" work without Claude; steps that need items tick
+themselves off once your inventory has them (/mdinv polled every few seconds).
+Nothing here goes to a stream on its own: the voice is only in your headset. The in-game answer box is part of
+the game picture, so a capture of the game window shows it.
+
+Claude backend (settings "backend"):
+  "auto" -> the API if a key is set (ANTHROPIC_API_KEY or api_key.txt next to this file, ~3 s), else the
+            claude CLI with your Claude Code sign-in (~7 s)
+  "api" / "cli" to force one.
+
+Run:  python assist.py           (normal)
+      python assist.py --test "why is my crafting CPU not starting"   (no mic: one typed question)
+      python assist.py --ws-test      (no mic, no Claude, no overlay POST: only the mod WebSocket; holding the
+                                       mod's push-to-talk key shows listening -> thinking -> a canned answer)
+Settings: settings.json next to this file (made on first run).
+"""
+
+import asyncio
+import base64
+import ctypes
+import io
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORK = HERE / "work"  # screenshots + logs (gitignored with the rest of scripts/stream)
+WORK.mkdir(exist_ok=True)
+SETTINGS = HERE / "settings.json"
+
+DEFAULTS = {
+    "hotkeys": ["HOME"],  # any one of these, held = talk. "CTRL+ALT+F" style combos work too. [] = only the mod's key
+    "pack": "",      # e.g. "My Pack 1.0 (Minecraft 26.1.2, NeoForge)"; "" = "a modded Minecraft pack"
+    "backend": "auto",
+    "model": "claude-opus-5-5",
+    "effort": "low",
+    "whisper_model": "small.en",
+    "live_transcript": True,  # show your words in the answer box while you're still holding the key
+    "live_every": 0.7,        # seconds between live transcript updates
+    "live_whisper_model": "base.en",  # smaller model for the live words (~1 s a pass vs ~3.5 s for small.en)
+    "voice": "en-US-EmmaMultilingualNeural",
+    "mic": "",       # part of the input device name; "" = Windows default mic
+    "speaker": "",   # part of the output device name; "" = Windows default output (your headset)
+    "overlay": "http://127.0.0.1:8770/assist",  # optional external answer box (POST); "" = off
+    "mod_ws": "127.0.0.1:8771",  # WebSocket server the ModDecoder mod connects to; "" = off
+    "history": 6,    # earlier questions + answers it remembers
+    "context_files": ["context/*.md"],
+    # World data from the server you're playing on: /mdlook (kubejs/md_look.js, installed on that server) over one
+    # SSH connection kept open. "" ssh = off. Only asked while a Minecraft window is open.
+    "world_ssh": "",    # ssh host (an alias from ~/.ssh/config works)
+    "world_rcon": "",   # command on that host that runs one RCON command given as its last argument
+    "player": "",       # your Minecraft name, for /mdlook and /mdinv
+    "recipes_export_dir": "",  # recipes.py update: the server's kubejs/export folder (copied over world_ssh)
+    "checklist_poll": 4,      # seconds between inventory checks while a checklist step needs items
+    "ae2_drives": [],         # [[x, y, z], ...] ME Drives whose items also count for the checklist (ae2count.py)
+    "ae2_dim": "minecraft:overworld",
+    "ae2_poll": 15,           # seconds between AE2 drive reads
+    "checklist_speak": True,  # say "Checked off ..." when the inventory ticks a step
+}
+
+VK = {"XBUTTON1": 0x05, "XBUTTON2": 0x06, "MBUTTON": 0x04, "SCROLL": 0x91, "PAUSE": 0x13, "INSERT": 0x2D,
+      "HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PGDN": 0x22, "CTRL": 0x11, "ALT": 0x12, "SHIFT": 0x10,
+      "RALT": 0xA5, "RCTRL": 0xA3, "CAPSLOCK": 0x14, "NUMPAD0": 0x60}
+VK.update({f"F{i}": 0x6F + i for i in range(1, 25)})
+VK.update({c: ord(c) for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"})
+
+# Mod words Whisper would otherwise mishear.
+VOCAB = ("Minecraft modpack. AE2, Applied Energistics, ME controller, ME drive, pattern provider, molecular assembler, "
+         "crafting CPU, co-processor, channels, smart cable, dense cable, P2P tunnel, interface, storage bus, "
+         "export bus, import bus, cell, quantum ring, Mekanism, Powah, Oritech, Create, Colossal Reactors, "
+         "turbine, RF, FE per tick, JEI, EMI, FTB Quests. Checklist, check off, tick off.")
+
+
+def log(*a):
+    line = time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a)
+    print(line, flush=True)
+    with open(WORK / "assist.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    if SETTINGS.exists():
+        s.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
+    else:
+        SETTINGS.write_text(json.dumps(DEFAULTS, indent=2), encoding="utf-8")
+    return s
+
+
+S = load_settings()
+
+
+# ---------- overlay ----------
+
+_overlay_q = queue.Queue()
+
+
+def _overlay_worker():
+    while True:
+        url, body = _overlay_q.get()
+        try:
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"},
+                                         method="POST")
+            urllib.request.urlopen(req, timeout=1).read()
+        except Exception:
+            pass  # overlay not running: the voice still works
+
+
+threading.Thread(target=_overlay_worker, daemon=True).start()
+
+
+def overlay(state, q="", a=""):
+    """Shows the answer box: POSTs to the external overlay (if any) and sends the same state to connected mods."""
+    if S["overlay"] and not WS_TEST:
+        _overlay_q.put((S["overlay"], json.dumps({"state": state, "q": q, "a": a}).encode()))  # never blocks
+    MODS.send({"type": "assist", "state": state, "q": q, "a": a})
+
+
+def overlay_checklist(data):
+    if S["overlay"] and not WS_TEST:
+        _overlay_q.put((S["overlay"].rsplit("/", 1)[0] + "/checklist", json.dumps(data).encode()))
+    MODS.send({"type": "checklist", "data": data})  # the mod ignores this for now
+
+
+# ---------- the ModDecoder mod (WebSocket server, default ws://127.0.0.1:8771) ----------
+
+WS_TEST = "--ws-test" in sys.argv
+
+
+class ModLink:
+    """WebSocket server the in-game mod connects to. Sends it the answer box state; takes its push-to-talk key
+    ({"type": "ptt", "down": true/false}) and its hello ({"type": "hello", "mc": ..., "mods": [...]}).
+    Runs its own asyncio loop in a daemon thread; send() is safe from any thread and never blocks."""
+
+    def __init__(self):
+        self.loop = None
+        self.clients = set()
+        self.ptt = {}           # connection -> key held
+        self.hello = None       # the last hello a mod sent (Minecraft version, mod names: later, speech hints)
+        self.last = None        # last assist state, sent to a mod when it connects
+        self.lock = threading.Lock()
+
+    def start(self, addr):
+        if not addr:
+            return
+        host, _, port = addr.rpartition(":")
+        ready = threading.Event()
+        threading.Thread(target=lambda: asyncio.run(self._serve(host or "127.0.0.1", int(port), ready)),
+                         daemon=True).start()
+        ready.wait(5)
+
+    async def _serve(self, host, port, ready):
+        from websockets.asyncio.server import serve
+        self.loop = asyncio.get_running_loop()
+        try:
+            async with serve(self._client, host, port, max_size=1 << 20) as server:
+                log(f"mod link: listening on ws://{host}:{port}")
+                ready.set()
+                await server.serve_forever()
+        except OSError as e:
+            log(f"mod link: can't listen on {host}:{port} ({e}); the in-game box and key are off")
+            ready.set()
+
+    async def _client(self, ws):
+        self.clients.add(ws)
+        log("mod link: mod connected")
+        try:
+            if self.last:
+                await ws.send(json.dumps(self.last))
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                kind = msg.get("type")
+                if kind == "ptt":
+                    with self.lock:
+                        self.ptt[ws] = bool(msg.get("down"))
+                    log("mod link: key", "down" if msg.get("down") else "up")
+                elif kind == "hello":
+                    self.hello = msg
+                    log(f"mod link: hello from Minecraft {msg.get('mc')} with {len(msg.get('mods') or [])} mods")
+        except Exception as e:
+            log("mod link: connection error:", repr(e))
+        finally:
+            self.clients.discard(ws)
+            with self.lock:
+                self.ptt.pop(ws, None)  # a mod that goes away mid-press lets go of the key
+            log("mod link: mod disconnected")
+
+    def held(self):
+        with self.lock:
+            return any(self.ptt.values())
+
+    def send(self, msg):
+        if msg.get("type") == "assist":
+            self.last = msg
+        if self.loop is None or not self.clients:
+            return
+        data = json.dumps(msg)
+
+        def go():
+            from websockets.asyncio.server import broadcast
+            broadcast(set(self.clients), data)
+        self.loop.call_soon_threadsafe(go)
+
+
+MODS = ModLink()
+
+
+# ---------- hotkey (polling, no hook: nothing is swallowed and focus never changes) ----------
+
+_user32 = ctypes.windll.user32
+
+
+def _down(vk):
+    return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def _combos():
+    out = []
+    for hk in S["hotkeys"]:
+        out.append([VK[p.strip().upper()] for p in hk.split("+")])
+    return out
+
+
+def hotkey_held(combos):
+    """The push-to-talk key: a global hotkey, or the mod's keybind (same path either way)."""
+    return MODS.held() or any(all(_down(v) for v in c) for c in combos)
+
+
+# ---------- screenshot ----------
+
+def _minecraft_rect():
+    import win32gui
+    found = []
+
+    def cb(h, _):
+        if win32gui.IsWindowVisible(h) and not win32gui.IsIconic(h):
+            t = win32gui.GetWindowText(h)
+            # "Minecraft* 26.1.2", or a pack's own title: "FTB Evolution 2 - Minecraft 26.1.2"
+            if t.startswith("Minecraft") or "Minecraft*" in t or re.search(r" - Minecraft \d", t):
+                found.append(h)
+    win32gui.EnumWindows(cb, None)
+    if not found:
+        return None
+    l, t, r, b = win32gui.GetWindowRect(found[0])
+    return (l, t, r, b) if r - l > 200 and b - t > 200 else None
+
+
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels for window rects, cursor and grabs
+except Exception:
+    pass
+
+CROP_W, CROP_H = 900, 560  # close-up at full resolution around the mouse (GUIs) or the crosshair (in world)
+
+
+def screenshot():
+    """Returns {"images": [whole game shrunk, sharp close-up], "world": None (filled in by the world lookup)}."""
+    import win32api
+    import win32gui
+    from PIL import ImageGrab
+    desk = ImageGrab.grab(all_screens=True).convert("RGB")
+    vx, vy = win32api.GetSystemMetrics(76), win32api.GetSystemMetrics(77)  # virtual desktop origin
+    rect = _minecraft_rect()
+    if rect:
+        l, t, r, b = rect
+    else:  # another game or no Minecraft window: the monitor the mouse is on
+        mon = win32api.GetMonitorInfo(win32api.MonitorFromPoint(win32gui.GetCursorPos(), 2))["Monitor"]
+        l, t, r, b = mon
+    game = desk.crop((l - vx, t - vy, r - vx, b - vy))
+    full = game.copy()
+    full.thumbnail((1568, 1568))
+    full_path = WORK / "shot.jpg"
+    full.save(full_path, quality=85)
+
+    cx, cy = win32gui.GetCursorPos()  # Minecraft keeps the hidden cursor on the crosshair while in world
+    cx, cy = min(max(cx - l, 0), r - l), min(max(cy - t, 0), b - t)
+    w, h = min(CROP_W, r - l), min(CROP_H, b - t)
+    x0 = min(max(cx - w // 2, 0), (r - l) - w)
+    y0 = min(max(cy - h // 2, 0), (b - t) - h)
+    crop_path = WORK / "shot_zoom.jpg"
+    game.crop((x0, y0, x0 + w, y0 + h)).save(crop_path, quality=90)
+    return {"images": [full_path, crop_path], "world": None, "minecraft": bool(rect)}
+
+
+class WorldLink:
+    """`/mdlook <player>` on the game server, over one SSH connection kept open (~0.05 s per lookup)."""
+
+    def __init__(self):
+        self.p = None
+        self.lock = threading.Lock()
+
+    def _start(self):
+        loop = ("while IFS= read -r l; do l=${l%$'\\r'}; " + S["world_rcon"] + " \"$l\" 2>&1; echo __MDEND__; done")
+        self.p = subprocess.Popen(["ssh", "-T", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=30",
+                                   S["world_ssh"], loop], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+
+    def look(self):
+        return self.run(f"mdlook {S['player']}")
+
+    def run(self, command):
+        with self.lock:
+            if self.p is None or self.p.poll() is not None:
+                self._start()
+            self.p.stdin.write(command + "\n")
+            self.p.stdin.flush()
+            out = []
+            for line in self.p.stdout:
+                if line.strip() == "__MDEND__":
+                    break
+                out.append(line.rstrip())
+            else:
+                self.p = None
+            text = "\n".join(out).strip()
+            if not text or "not online" in text or "Unknown or incomplete command" in text or "Traceback" in text:
+                return None  # playing somewhere else, or the script isn't on this server
+            return text
+
+
+WORLD = WorldLink()
+
+
+def add_world(shot):
+    """Starts the world lookup next to the recording; handle() waits for it (at most 2 s)."""
+    shot["world_done"] = threading.Event()
+    if not S.get("world_ssh") or not shot.get("minecraft"):
+        shot["world_done"].set()
+        return
+
+    def run():
+        t = time.time()
+        try:
+            shot["world"] = WORLD.look()
+            log(f"world data {'yes' if shot['world'] else 'none'} ({time.time() - t:.2f}s)")
+        except Exception as e:
+            log("world lookup failed:", repr(e))
+        shot["world_done"].set()
+    threading.Thread(target=run, daemon=True).start()
+
+
+def message_content(question, shot):
+    """The user message: both images, any world info, then the question."""
+    blocks = []
+    for p in shot["images"]:
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                   "data": base64.standard_b64encode(p.read_bytes()).decode()}})
+    text = ("Image 1: their whole game screen (shrunk). Image 2: a full-resolution close-up around their mouse "
+            "cursor, or the crosshair when no menu is open; read small text and item names there.\n")
+    if shot.get("world"):
+        text += ("World data from the server at the moment they asked (exact, trust it over the picture):\n"
+                 + shot["world"] + "\n")
+    text += CHECK.prompt_text()
+    blocks.append({"type": "text", "text": text + "Question: " + question})
+    return blocks
+
+
+# ---------- mic + whisper ----------
+
+def _device(kind, part):
+    if not part:
+        return None
+    import sounddevice as sd
+    for i, d in enumerate(sd.query_devices()):
+        if part.lower() in d["name"].lower() and d[f"max_{kind}_channels"] > 0:
+            return i
+    log(f"no {kind} device matching {part!r}, using the default")
+    return None
+
+
+class Recorder:
+    def __init__(self):
+        import sounddevice as sd
+        self.sd = sd
+        self.frames = []
+        self.stream = None
+
+    def start(self):
+        self.frames = []
+        self.stream = self.sd.InputStream(samplerate=16000, channels=1, dtype="float32",
+                                          device=_device("input", S["mic"]),
+                                          callback=lambda d, n, t, st: self.frames.append(d.copy()))
+        self.stream.start()
+
+    def snapshot(self):
+        import numpy as np
+        frames = list(self.frames)
+        return np.concatenate(frames)[:, 0] if frames else np.zeros(0, dtype="float32")
+
+    def stop(self):
+        import numpy as np
+        self.stream.stop()
+        self.stream.close()
+        return np.concatenate(self.frames)[:, 0] if self.frames else np.zeros(0, dtype="float32")
+
+
+_whisper = {}  # model name -> WhisperModel
+_whisper_locks = {}
+_whisper_guard = threading.Lock()
+
+
+def transcribe(audio, cancel=None, model=None):
+    """Audio to text. With cancel (an Event), gives up between segments once it is set and returns None.
+    model defaults to whisper_model (the accurate one, used for the question that gets asked)."""
+    name = model or S["whisper_model"]
+    with _whisper_guard:
+        lock = _whisper_locks.setdefault(name, threading.Lock())
+    with lock:
+        if name not in _whisper:
+            from faster_whisper import WhisperModel
+            _whisper[name] = WhisperModel(name, device="cpu", compute_type="int8")
+        segs, _ = _whisper[name].transcribe(audio, language="en", beam_size=1, initial_prompt=VOCAB, vad_filter=True)
+        out = []
+        for s in segs:
+            if cancel is not None and cancel.is_set():
+                return None
+            out.append(s.text.strip())
+    return " ".join(out).strip()
+
+
+class LiveTranscript:
+    """While the key is held, re-transcribes what's been said so far and shows it in the answer box.
+    The final, full transcription after you let go is still the one that gets asked."""
+
+    def __init__(self, rec):
+        self.rec = rec
+        self.done = threading.Event()
+        self.text = ""
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        heard = 0
+        while not self.done.wait(S["live_every"]):
+            audio = self.rec.snapshot()
+            if len(audio) < 16000 * 0.6 or len(audio) == heard:
+                continue
+            heard = len(audio)
+            try:
+                text = transcribe(audio, cancel=self.done, model=S["live_whisper_model"])
+            except Exception as e:
+                log("live transcript failed:", repr(e))
+                return
+            if text and not self.done.is_set():
+                self.text = text
+                overlay("listening", text)
+
+    def stop(self):
+        self.done.set()
+        self.thread.join(timeout=3)
+        return self.text
+
+
+# ---------- Claude ----------
+
+def _context_notes():
+    parts = []
+    for pattern in S["context_files"]:
+        base = HERE
+        for p in sorted(base.glob(pattern)) if any(c in pattern for c in "*?") else [base / pattern]:
+            p = p.resolve()
+            if p.exists():
+                parts.append(f"<notes file=\"{p.name}\">\n{p.read_text(encoding='utf-8')}\n</notes>")
+    return "\n\n".join(parts)
+
+
+def system_prompt():
+    return (
+        f"You are a voice co-pilot for a Minecraft streamer who is live right now, playing "
+        f"{S['pack'] or 'a modded Minecraft pack'}. "
+        "They hold a key, ask a question out loud and you answer in their headset, so they never have to "
+        "leave the game to read a guide.\n"
+        "Every question comes with a screenshot of their game at the moment they asked. Look at it first: "
+        "name what you see when it matters (a block, a GUI, an error, a missing cable or channel) and debug "
+        "their actual setup, not a generic one.\n"
+        "Your reply is read aloud by a text-to-speech voice:\n"
+        "- One to three short sentences, about 50 words at most, unless they ask for steps. For steps, give at "
+        "most the next three, then stop; they will ask for more.\n"
+        "- Plain spoken words only: no markdown, lists, symbols, emoji or URLs. Say numbers with what they "
+        "count (\"eight channels\", \"two thousand FE a tick\").\n"
+        "- If you cannot tell from the screenshot, say what to point the camera at or what to open. If you are "
+        "not sure a mod works the way you think in this pack's version, say so in a few words instead of "
+        "guessing. Wrong confident advice on a live stream is worse than \"check JEI for that recipe\".\n"
+        "Checklist: one checklist can be on their screen; each message shows it with step numbers. When they ask "
+        "for a checklist, a plan or the steps for a build, say one short sentence out loud (\"I put the eight "
+        "steps on your checklist\"), then on a new line write @@CHECKLIST and one line of JSON. That line is never "
+        "read aloud, so it is the one exception to the plain-words rule. Formats:\n"
+        '@@CHECKLIST {"set": {"title": "Turbine", "items": [{"text": "Craft 34 turbine casings", '
+        '"need": {"mod:item_id": 34}}, {"text": "Place the controller"}]}}\n'
+        '@@CHECKLIST {"check": [2]} and the same with "uncheck", "remove" (step numbers), "add" (items), '
+        '"rename" (a title), or {"clear": true}, {"hide": true}, {"show": true}. Several ops can go in a list.\n'
+        "Steps: up to twelve, each under eight words, in build order. Give \"need\" only for steps that are about "
+        "having items (gather, craft), with the item's registry id and the full count: it ticks itself off when "
+        "their inventory holds that many and shows their progress. When any variant of an item will do (steel from "
+        "any mod, any planks, any glass), use the item tag with a # instead of an id: {\"#c:ingots/steel\": 140}; "
+        "any item in the tag counts. Only use ids and tags you are sure of (the inventory in "
+        "the world data shows exact ids); leave need out otherwise. If you are unsure of a recipe or a count in "
+        "this pack, make the step \"Check the recipe in JEI\" instead of guessing.\n"
+        "Recipes: you can look up this pack's real recipes (the server's, so what JEI shows) with the Bash tool, "
+        "and that is the only command you may run: `python ../recipes.py find <words>` for an item id, "
+        "`python ../recipes.py show <id>` for the recipes and machines that make it, and "
+        "`python ../recipes.py need <id> <count> [<id> <count> ...]` for the crafting steps and the totals to "
+        "gather. Use it before you put recipe counts or ids in a checklist, and when they ask what something "
+        "needs or how it's made; not for other questions. Before the first lookup, write one short sentence such "
+        "as \"Let me check the recipes.\" so they hear something. Put the totals in the checklist's need "
+        "(tags stay tags, e.g. {\"#c:ingots/graphite\": 155}), and say which machine a non-crafting part comes "
+        "from.\n"
+        + "Web search: you can search the web only when they ask you to (\"look it up\", \"search the web\", "
+          "\"google it\"); those questions reach a version of you that has search. Otherwise answer from what you "
+          "know and the notes; if that isn't enough, say so and suggest they ask you to look it up.\n" +
+        "Notes the streamer collected (versions may differ from the pack they are playing):\n\n"
+        + _context_notes()
+    )
+
+
+def _have_api_key():
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return True
+    kf = HERE / "api_key.txt"
+    if kf.exists() and kf.read_text().strip():
+        os.environ["ANTHROPIC_API_KEY"] = kf.read_text().strip()
+        return True
+    return False
+
+
+history = []  # [(question, answer)]
+
+
+def ask_api(question, shot):
+    import anthropic
+    client = anthropic.Anthropic()
+    msgs = []
+    for q, a in history[-S["history"]:]:
+        msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+    msgs.append({"role": "user", "content": message_content(question, shot)})
+    resp = client.messages.create(
+        model=S["model"], max_tokens=4000,
+        system=[{"type": "text", "text": system_prompt(), "cache_control": {"type": "ephemeral"}}],
+        thinking={"type": "adaptive"},
+        output_config={"effort": S["effort"]},
+        messages=msgs,
+        extra_headers={"anthropic-beta": "server-side-fallback-2026-07-01"},
+        extra_body={"fallbacks": "default"},
+    )
+    if resp.stop_reason == "refusal":
+        return "I can't help with that one."
+    return " ".join(b.text for b in resp.content if b.type == "text").strip()
+
+
+class CliSession:
+    """One `claude -p` process kept open for the whole stream (stream-json in and out).
+
+    Saves the ~2-3 s start-up per question, sends the screenshot inside the message (no extra turn to open a
+    file), remembers earlier questions itself, and streams the answer so the voice can start on sentence one.
+    Restarted after `cli_max_questions` questions so the screenshots it keeps don't slow it down.
+    """
+
+    def __init__(self, name="claude", system=None, effort=None, system_file="system.txt", tools=(), allowed=None):
+        self.p = None
+        self.count = 0
+        self.lock = threading.Lock()
+        self.name = name
+        self.system = system or system_prompt   # called at each (re)start
+        self.effort = effort                    # None = settings "effort"
+        self.system_file = system_file
+        self.tools = list(tools)                # built-in tools it may use, e.g. ["WebSearch", "WebFetch"]
+        self.allowed = list(allowed) if allowed is not None else self.tools  # permission rules (others are denied)
+
+    def _start(self):
+        self.close()
+        sp = WORK / self.system_file
+        sp.write_text(self.system(), encoding="utf-8")
+        cmd = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages", "--model", S["model"], "--effort", self.effort or S["effort"],
+               "--tools", ",".join(self.tools) or "",
+               *(["--allowedTools", *self.allowed] if self.allowed else []),
+               "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+               "--system-prompt-file", str(sp)]
+        self.p = subprocess.Popen(subprocess.list2cmdline(cmd), shell=True, cwd=WORK, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        self.count = 0
+        log(f"{self.name} session started")
+
+    def close(self):
+        if self.p and self.p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True)
+        self.p = None
+
+    def warm(self):
+        with self.lock:
+            self._start()
+
+    def ask(self, question, shot, on_text, content=None):
+        """Streams answer text to on_text(delta); returns the whole answer. content replaces the usual message."""
+        with self.lock:
+            if self.p is None or self.p.poll() is not None or self.count >= S.get("cli_max_questions", 15):
+                self._start()
+            self.count += 1
+            msg = {"type": "user", "message": {"role": "user",
+                                               "content": content or message_content(question, shot)}}
+            p = self.p
+            p.stdin.write(json.dumps(msg) + "\n")
+            p.stdin.flush()
+            watchdog = threading.Timer(150, self.close)  # a stuck answer kills the session (recipe lookups take ~45 s)
+            watchdog.start()
+            streamed = []
+            try:
+                for line in p.stdout:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("type") == "stream_event":
+                        e = ev.get("event", {})
+                        d = e.get("delta", {})
+                        if e.get("type") == "content_block_delta" and d.get("type") == "text_delta":
+                            streamed.append(d["text"])
+                            on_text(d["text"])
+                    elif ev.get("type") == "result":
+                        if ev.get("is_error"):
+                            log(f"{self.name} error:", str(ev.get("result"))[:300])
+                        text = "".join(streamed).strip()
+                        if not text:  # nothing streamed: speak the final result instead
+                            text = str(ev.get("result") or "").strip()
+                            on_text(text)
+                        return text
+            finally:
+                watchdog.cancel()
+            self.p = None
+            log(f"{self.name} session ended mid-answer")
+            on_text("Sorry, Claude didn't answer. Ask again.")
+            return ""
+
+
+# The answer session may run only the recipe lookup (recipes.py, the pack's real recipes: what JEI shows).
+CLI = CliSession(tools=["Bash"], allowed=["Bash(python ../recipes.py:*)"])
+
+# Web search only when they ask for it ("look it up", "search the web", "google it"...): those questions go to a
+# second kept-open session that has the WebSearch and WebFetch tools; every other question has no tools at all.
+SEARCH_ASKED = re.compile(
+    r"\b(?:look(?:s|ing)? (?:it |that |this |them )?up|google|googl(?:e|ing)|web ?search|"
+    r"search (?:the )?(?:web|internet|online|it|that|for (?:it|that))|(?:look|check|search) (?:it |that )?online|"
+    r"(?:on|from) the (?:web|internet)|check the wiki)\b", re.I)
+
+
+def search_system_prompt():
+    return (system_prompt() + "\nThey asked you to look this up, so use web search for this answer (two searches "
+            "at most; WebFetch a page only if the search results don't answer it). Before the first search, write "
+            "one short sentence such as \"Let me look that up.\" so they hear something while you search. Then "
+            "answer by the same spoken rules: no URLs or site names read out unless they ask where it came from, "
+            "and say if the sources disagree or are for another version of the pack or mod. Don't add a list of "
+            "sources or links at the end; everything you write is read aloud.\n")
+
+
+SEARCH_CLI = CliSession("web-search", system=search_system_prompt, system_file="system_search.txt",
+                        tools=["WebSearch", "WebFetch"])
+
+
+class NoSources:
+    """Web search answers end with a "Sources:" list of links: keep it out of the voice and the box.
+    Also puts a space back where the text resumes after a search ("Let me look that up.I found...")."""
+
+    def __init__(self, out):
+        self.out, self.line, self.done, self.last = out, "", False, ""
+
+    def _emit(self, text):
+        if self.last and self.last[-1] in ".!?" and text[:1].isalnum():
+            text = " " + text
+        if text:
+            self.last = text
+            self.out(text)
+
+    def feed(self, delta):
+        if self.done:
+            return
+        self.line += delta
+        while "\n" in self.line:
+            head, self.line = self.line.split("\n", 1)
+            if head.strip().lstrip("*#").lower().startswith("sources"):
+                self.done = True
+                return
+            self._emit(head + "\n")
+        if len(self.line) > 12 and not self.line.strip().lstrip("*#").lower().startswith("sources"):
+            self._emit(self.line)
+            self.line = ""
+
+    def finish(self):
+        if not self.done and self.line and not self.line.strip().lstrip("*#").lower().startswith("sources"):
+            self._emit(self.line)
+        self.line = ""
+
+
+def ask_cli(question, shot, on_text=lambda t: None):
+    if SEARCH_ASKED.search(question):
+        log("web search asked")
+        f = NoSources(on_text)
+        a = SEARCH_CLI.ask(question, shot, f.feed)
+        f.finish()
+        a = re.split(r"\n\s*[*#]*\s*sources\b", a, flags=re.I)[0].strip()
+        return re.sub(r"([.!?])(?=[A-Za-z])", r"\1 ", a)
+    a = CLI.ask(question, shot, on_text)
+    return re.sub(r"([.!?])(?=[A-Z])", r"\1 ", a)  # "Let me check the recipes.I put..." after a lookup
+
+
+from checklist import Checklist, SpokenFilter, parse_inv, split_answer  # noqa: E402
+CHECK = Checklist(WORK / "checklist.json", overlay_checklist, log)
+
+
+_bad_tags = set()
+
+
+def count_tag(tag):
+    """How many items in the player's inventory are in an item tag ("#c:ingots/steel"), via vanilla
+    `execute if items`. None if the server didn't answer or doesn't know the tag (logged once)."""
+    if tag in _bad_tags or not re.fullmatch(r"#[a-z0-9_.-]+:[a-z0-9_./-]+", tag):
+        return None
+    out = WORLD.run(f"execute if items entity {S['player']} container.* {tag}") or ""
+    m = re.search(r"Count: (\d+)", out)
+    if m:
+        return int(m.group(1))
+    if out.startswith("Test failed"):
+        return 0
+    if "Unknown item tag" in out:
+        _bad_tags.add(tag)
+        log(f"checklist: the server has no item tag {tag}")
+    return None
+
+
+from ae2count import count_drives  # noqa: E402
+_ae2 = {"at": 0.0, "items": None, "warned": False}
+
+
+def checklist_poller():
+    """Keeps the overlay in sync and ticks off "need" steps from the inventory on the server."""
+    while True:
+        time.sleep(S["checklist_poll"])
+        try:
+            CHECK.push()  # also redraws it after the overlay restarts
+            if not (S.get("world_ssh") and CHECK.wants_inventory() and _minecraft_rect()):
+                continue
+            counts = parse_inv(WORLD.run(f"mdinv {S['player']}"))
+            if counts is None:
+                continue  # not on that server
+            for tag in CHECK.needed_tags():
+                n = count_tag(tag)
+                if n is not None:
+                    counts[tag] = n
+            # plus what's in the AE2 drives (ae2count.py), read every ae2_poll seconds: a drive is ~100 KB of data
+            if S.get("ae2_drives"):
+                if time.time() - _ae2["at"] >= S.get("ae2_poll", 15):
+                    _ae2["at"] = time.time()
+                    got = count_drives(WORLD.run, S["ae2_drives"], S.get("ae2_dim", "minecraft:overworld"))
+                    if got is None:
+                        if _ae2["items"] is not None or not _ae2["warned"]:
+                            log("checklist: no AE2 drive answered at", S["ae2_drives"])
+                        _ae2["warned"] = True
+                    _ae2["items"] = got
+                for k, v in (_ae2["items"] or {}).items():
+                    if not k.startswith("#"):
+                        counts[k] = counts.get(k, 0) + v
+            for text in CHECK.update_inventory(counts):
+                log("checklist: inventory ticked", text)
+                if S.get("checklist_speak") and busy.acquire(blocking=False):
+                    try:
+                        speak(f"Checked off {text}.")
+                    finally:
+                        busy.release()
+        except Exception as e:
+            log("checklist poll failed:", repr(e))
+
+
+def use_api():
+    return S["backend"] == "api" or (S["backend"] == "auto" and _have_api_key())
+
+
+def ask(question, shot, on_text):
+    if use_api():
+        a = ask_api(question, shot)
+        on_text(a)
+        return a
+    return ask_cli(question, shot, on_text)
+
+
+# ---------- voice ----------
+
+_stop_voice = threading.Event()
+
+
+def _synth(text):
+    import asyncio
+    import edge_tts
+    import soundfile as sf
+
+    async def go():
+        buf = io.BytesIO()
+        async for chunk in edge_tts.Communicate(text, S["voice"]).stream():
+            if chunk["type"] == "audio":
+                buf.write(chunk["data"])
+        return buf.getvalue()
+
+    return sf.read(io.BytesIO(asyncio.run(go())), dtype="float32")
+
+
+def _sentences(text):
+    import re
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
+    # first chunk short so the voice starts fast, the rest in pairs
+    return parts[:1] + [" ".join(parts[i:i + 2]) for i in range(1, len(parts), 2)]
+
+
+class Voice:
+    """Takes text as it arrives (feed), speaks each sentence as soon as it is complete.
+    One thread makes the audio, another plays it, so sentence two is made while sentence one plays."""
+
+    def __init__(self):
+        import re
+        self.re = re
+        self.buf = ""
+        self.first_at = None
+        self.text_q = queue.Queue()
+        self.audio_q = queue.Queue()
+        _stop_voice.clear()
+        threading.Thread(target=self._make, daemon=True).start()
+        self.player = threading.Thread(target=self._play, daemon=True)
+        self.player.start()
+
+    def feed(self, delta):
+        self.buf += delta
+        while True:
+            m = self.re.search(r"[.!?](\s+)", self.buf)
+            if not m:
+                return
+            self.say(self.buf[:m.start() + 1])
+            self.buf = self.buf[m.end():]
+
+    def say(self, sentence):
+        if sentence.strip():
+            self.text_q.put(sentence.strip())
+
+    def finish(self):
+        self.say(self.buf)
+        self.buf = ""
+        self.text_q.put(None)
+
+    def wait(self):
+        self.player.join()
+
+    def _make(self):
+        while (t := self.text_q.get()) is not None:
+            if _stop_voice.is_set():
+                break
+            try:
+                self.audio_q.put(_synth(t))
+            except Exception as e:
+                log("voice failed:", repr(e))
+        self.audio_q.put(None)
+
+    def _play(self):
+        import sounddevice as sd
+        device = _device("output", S["speaker"])
+        while (x := self.audio_q.get()) is not None:
+            if _stop_voice.is_set():
+                break
+            data, sr = x
+            self.first_at = self.first_at or time.time()
+            if "--quiet" in sys.argv:
+                log(f"(quiet: {len(data) / sr:.1f}s of speech not played)")
+                continue
+            sd.play(data, sr, device=device)
+            sd.wait()
+
+
+def speak(text):
+    v = Voice()
+    v.feed(text)
+    v.finish()
+    v.wait()
+
+
+def stop_speaking():
+    import sounddevice as sd
+    _stop_voice.set()
+    sd.stop()
+
+
+# ---------- main ----------
+
+busy = threading.Lock()
+
+
+def handle(audio_or_text, shot, partial=""):
+    with busy:
+        t0 = time.time()
+        if isinstance(audio_or_text, str):
+            q = audio_or_text
+        else:
+            overlay("thinking", partial or "...")  # keep the live words up while the final pass runs
+            q = transcribe(audio_or_text)
+        if len(q) < 3:
+            overlay("hide")
+            log("heard nothing")
+            return
+        log("Q:", q)
+        overlay("thinking", q)
+        quick = CHECK.local(q)
+        if quick:
+            log(f"checklist ({time.time() - t0:.1f}s):", quick)
+            overlay("answer", q, quick)
+            history.append((q, quick))
+            speak(quick)
+            return
+        if shot.get("world_done"):
+            shot["world_done"].wait(2)  # started at key press, normally long done
+        t1 = time.time()
+        voice = Voice()
+        shown = []
+
+        def spoken(delta):
+            voice.feed(delta)
+            shown.append(delta)
+            overlay("answer", q, "".join(shown))
+        filt = SpokenFilter(spoken)  # the @@CHECKLIST line is acted on, never read out
+        try:
+            a = ask(q, shot, filt.feed)
+        except Exception as e:
+            log("ask failed:", repr(e))
+            a = "Sorry, that failed. Check the assistant window."
+            voice.feed(a)
+        filt.finish()
+        voice.finish()
+        a, ops = split_answer(a)
+        if ops:
+            try:
+                log("checklist:", ", ".join(CHECK.apply(ops)) or "no change")
+            except Exception as e:
+                log("checklist ops failed:", repr(e), ops)
+        t2 = time.time()
+        log(f"A ({t1 - t0:.1f}s whisper, {t2 - t1:.1f}s claude):", a)
+        history.append((q, a))
+        overlay("answer", q, a)
+        voice.wait()
+        first = f"{voice.first_at - t0:.1f}s" if voice.first_at else "never"
+        log(f"voice started {first} after letting go, done after {time.time() - t0:.1f}s")
+
+
+def ws_test():
+    """--ws-test: only the mod link. No mic, Claude, voice, screenshot or overlay POST. Holding the mod's
+    push-to-talk key runs the same hold/let-go check as main() (hotkey_held) and shows a canned answer."""
+    MODS.start(S["mod_ws"] or "127.0.0.1:8771")
+    combos = []  # the mod's key only, so a key press on this PC can't interfere with the test
+    log("ws-test: waiting for the mod's push-to-talk key (Ctrl+C to stop)")
+    while True:
+        if hotkey_held(combos):
+            pressed = time.time()
+            overlay("listening")
+            while hotkey_held(combos):
+                time.sleep(0.02)
+            held = time.time() - pressed
+            q = f"(ws-test) you held the key for {held:.1f} seconds"
+            log(f"ws-test: key released after {held:.2f}s")
+            overlay("thinking", q)
+            time.sleep(1)
+            overlay("answer", q, "This is a canned answer from assist.py --ws-test. No mic or Claude was used.")
+            time.sleep(3)
+            overlay("hide")
+        time.sleep(0.02)
+
+
+def main():
+    if WS_TEST:
+        try:
+            ws_test()
+        except KeyboardInterrupt:
+            pass
+        return
+    MODS.start(S["mod_ws"])
+    if "--test" in sys.argv:
+        q = sys.argv[sys.argv.index("--test") + 1]
+        shot = screenshot()
+        if "--world" in sys.argv:  # pretend Minecraft is open, to test the lookup
+            shot["minecraft"] = True
+        add_world(shot)
+        handle(q, shot)
+        import sounddevice as sd
+        sd.wait()
+        return
+
+    combos = _combos()
+    log("loading speech model...")
+    import numpy as np
+    transcribe(np.zeros(1600, dtype="float32"))  # warm up so the first question is fast
+    if S["live_transcript"]:
+        transcribe(np.zeros(1600, dtype="float32"), model=S["live_whisper_model"])
+    _synth("Ready.")
+    if not use_api():
+        CLI.warm()  # open the Claude session now so the first question doesn't pay for it
+        threading.Thread(target=SEARCH_CLI.warm, daemon=True).start()  # and the web-search one
+    backend =S["backend"] if S["backend"] != "auto" else ("api" if _have_api_key() else "cli")
+    keys = S["hotkeys"] + (["the mod's key"] if S["mod_ws"] else [])
+    log(f"ready. hold {' or '.join(keys)} and ask. backend={backend} model={S['model']}")
+    threading.Thread(target=checklist_poller, daemon=True).start()
+    rec = Recorder()
+    while True:
+        if hotkey_held(combos):
+            pressed = time.time()
+            stop_speaking()
+            shot = screenshot()
+            add_world(shot)
+            rec.start()
+            overlay("listening")
+            live = LiveTranscript(rec) if S["live_transcript"] and not busy.locked() else None
+            while hotkey_held(combos):
+                time.sleep(0.02)
+            audio = rec.stop()
+            partial = live.stop() if live else ""
+            if time.time() - pressed < 0.45:
+                overlay("hide")  # a tap only stops the voice
+                continue
+            if busy.locked():
+                log("still answering the last one; ignored")
+                continue
+            threading.Thread(target=handle, args=(audio, shot, partial), daemon=True).start()
+        time.sleep(0.02)
+
+
+if __name__ == "__main__":
+    main()
