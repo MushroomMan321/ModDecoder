@@ -24,7 +24,7 @@ final class AnswerBox {
     private static final int HINT = 0xFFFF9A6A;
     private static final long HINT_MILLIS = 4000;
 
-    private record State(String state, String q, String a) {}
+    private record State(String state, String q, String a, long at) {}
 
     private static volatile State current;       // null = hidden
     private static volatile long hintUntil;
@@ -33,7 +33,7 @@ final class AnswerBox {
 
     static void update(String state, String q, String a) {
         switch (state) {
-            case "listening", "thinking", "answer" -> current = new State(state, q, a);
+            case "listening", "thinking", "answer" -> current = new State(state, q, a, System.currentTimeMillis());
             case "hide" -> current = null;
             default -> { } // unknown states from a newer app: ignore
         }
@@ -54,6 +54,12 @@ final class AnswerBox {
         Minecraft mc = Minecraft.getInstance();
         Font font = mc.font;
         State s = current;
+        int answerSeconds = ModDecoderConfig.answerSeconds();
+        if (s != null && "answer".equals(s.state()) && answerSeconds > 0
+                && System.currentTimeMillis() - s.at() > answerSeconds * 1000L) {
+            current = null; // like the old overlay: an answer goes away by itself (the app sends no hide after it)
+            s = null;
+        }
         if (s == null) {
             if (System.currentTimeMillis() < hintUntil) {
                 drawLines(g, font, List.of(new Line(

@@ -19,6 +19,10 @@ public final class ModDecoderConfig {
             .comment("Maximum width of the answer box, in percent of the screen width.")
             .defineInRange("boxWidthPercent", 40, 20, 90);
 
+    public static final ModConfigSpec.IntValue ANSWER_SECONDS = BUILDER
+            .comment("Seconds an answer stays on screen after its last update (0 = until the app hides it).")
+            .defineInRange("answerSeconds", 30, 0, 600);
+
     static final ModConfigSpec SPEC = BUILDER.build();
 
     private ModDecoderConfig() {}
@@ -57,6 +61,14 @@ public final class ModDecoderConfig {
             return BOX_WIDTH_PERCENT.getAsInt();
         } catch (IllegalStateException notLoadedYet) {
             return BOX_WIDTH_PERCENT.getDefault();
+        }
+    }
+
+    static int answerSeconds() {
+        try {
+            return ANSWER_SECONDS.getAsInt();
+        } catch (IllegalStateException notLoadedYet) {
+            return ANSWER_SECONDS.getDefault();
         }
     }
 }

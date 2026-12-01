@@ -27,3 +27,6 @@ mod/src/generated/**/.cache/
 .project
 .settings/
 .DS_Store
+
+# end-to-end test captures
+test-output/

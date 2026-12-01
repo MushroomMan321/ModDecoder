@@ -50,9 +50,15 @@ neoForge {
     runs {
         client {
             client()
+            gameDirectory = project.file('run/client')
+            // gradlew runClient -PquickPlay=localhost:25565 joins that server straight away
+            if (project.hasProperty('quickPlay')) {
+                programArguments.addAll '--quickPlayMultiplayer', project.property('quickPlay').toString()
+            }
         }
         server {
             server()
+            gameDirectory = project.file('run/server')
             programArgument '--nogui'
         }
         configureEach {

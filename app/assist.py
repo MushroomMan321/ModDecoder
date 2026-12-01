@@ -29,6 +29,10 @@ Run:  python assist.py           (normal)
       python assist.py --test "why is my crafting CPU not starting"   (no mic: one typed question)
       python assist.py --ws-test      (no mic, no Claude, no overlay POST: only the mod WebSocket; holding the
                                        mod's push-to-talk key shows listening -> thinking -> a canned answer)
+Test options (combine with the normal run):
+      --settings <file>   read settings from this file instead of settings.json (never written)
+      --wav-in <file>     while push-to-talk is held, "hear" this WAV (played in at real time) instead of the mic
+      --tts-out <file>    write each spoken answer to this WAV instead of playing it
 Settings: settings.json next to this file (made on first run).
 """
 
@@ -50,7 +54,16 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WORK = HERE / "work"  # screenshots + logs (gitignored with the rest of scripts/stream)
 WORK.mkdir(exist_ok=True)
-SETTINGS = HERE / "settings.json"
+
+
+def _arg(name):
+    """Value after a --flag on the command line, or None."""
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else None
+
+
+SETTINGS = Path(_arg("--settings")) if _arg("--settings") else HERE / "settings.json"
+WAV_IN = _arg("--wav-in")
+TTS_OUT = _arg("--tts-out")
 
 DEFAULTS = {
     "hotkeys": ["HOME"],  # any one of these, held = talk. "CTRL+ALT+F" style combos work too. [] = only the mod's key
@@ -106,7 +119,7 @@ def load_settings():
     s = dict(DEFAULTS)
     if SETTINGS.exists():
         s.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
-    else:
+    elif not _arg("--settings"):
         SETTINGS.write_text(json.dumps(DEFAULTS, indent=2), encoding="utf-8")
     return s
 
@@ -161,7 +174,9 @@ class ModLink:
         self.clients = set()
         self.ptt = {}           # connection -> key held
         self.hello = None       # the last hello a mod sent (Minecraft version, mod names: later, speech hints)
-        self.last = None        # last assist state, sent to a mod when it connects
+        self.last = None        # last assist state, sent to a mod when it connects (if still current)
+        self.last_at = 0.0
+        self.checklist = None   # last checklist sent: the poller pushes it every few seconds, mods get changes only
         self.lock = threading.Lock()
 
     def start(self, addr):
@@ -189,8 +204,12 @@ class ModLink:
         self.clients.add(ws)
         log("mod link: mod connected")
         try:
-            if self.last:
-                await ws.send(json.dumps(self.last))
+            last, age = self.last, time.time() - self.last_at
+            # a box in progress, or an answer the mod would still be showing (it hides answers after ~30 s)
+            if last and last.get("state") != "hide" and (last.get("state") != "answer" or age < 25):
+                await ws.send(json.dumps(last))
+            if self.checklist:
+                await ws.send(json.dumps(self.checklist))
             async for raw in ws:
                 try:
                     msg = json.loads(raw)
@@ -218,7 +237,11 @@ class ModLink:
 
     def send(self, msg):
         if msg.get("type") == "assist":
-            self.last = msg
+            self.last, self.last_at = msg, time.time()
+        elif msg.get("type") == "checklist":
+            if msg == self.checklist:
+                return
+            self.checklist = msg
         if self.loop is None or not self.clients:
             return
         data = json.dumps(msg)
@@ -392,6 +415,47 @@ def _device(kind, part):
             return i
     log(f"no {kind} device matching {part!r}, using the default")
     return None
+
+
+class WavRecorder:
+    """--wav-in: stands in for the mic. From start() it feeds the WAV in at real time (16 kHz mono), so the live
+    transcript and the final transcription see exactly what a mic would have heard while the key was held."""
+
+    def __init__(self, path):
+        import numpy as np
+        import soundfile as sf
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+        data = data.mean(axis=1)
+        if sr != 16000:  # linear resample: plenty for speech recognition
+            n = int(len(data) * 16000 / sr)
+            data = np.interp(np.linspace(0, len(data) - 1, n), np.arange(len(data)), data).astype("float32")
+        self.audio = data
+        self.frames = []
+        self.done = threading.Event()
+        log(f"wav-in: {path} ({len(data) / 16000:.2f}s) replaces the mic")
+
+    def start(self):
+        self.frames = []
+        self.done = threading.Event()
+        threading.Thread(target=self._feed, args=(self.done, self.frames), daemon=True).start()
+
+    def _feed(self, done, frames):
+        step = 1600  # 0.1 s blocks, like a sound card callback
+        t0 = time.time()
+        for i in range(0, len(self.audio), step):
+            if done.is_set():
+                return
+            frames.append(self.audio[i:i + step].reshape(-1, 1))
+            time.sleep(max(0.0, t0 + (i + step) / 16000 - time.time()))
+
+    def snapshot(self):
+        import numpy as np
+        frames = list(self.frames)
+        return np.concatenate(frames)[:, 0] if frames else np.zeros(0, dtype="float32")
+
+    def stop(self):
+        self.done.set()
+        return self.snapshot()
 
 
 class Recorder:
@@ -884,16 +948,27 @@ class Voice:
     def _play(self):
         import sounddevice as sd
         device = _device("output", S["speaker"])
+        saved = []
         while (x := self.audio_q.get()) is not None:
             if _stop_voice.is_set():
                 break
             data, sr = x
             self.first_at = self.first_at or time.time()
+            if TTS_OUT:
+                saved.append((data, sr))
+                continue
             if "--quiet" in sys.argv:
                 log(f"(quiet: {len(data) / sr:.1f}s of speech not played)")
                 continue
             sd.play(data, sr, device=device)
             sd.wait()
+        if TTS_OUT and saved:
+            import numpy as np
+            import soundfile as sf
+            sr = saved[0][1]
+            audio = np.concatenate([d for d, r in saved if r == sr])
+            sf.write(TTS_OUT, audio, sr)
+            log(f"tts-out: {len(audio) / sr:.1f}s of speech written to {TTS_OUT}")
 
 
 def speak(text):
@@ -904,8 +979,10 @@ def speak(text):
 
 
 def stop_speaking():
-    import sounddevice as sd
     _stop_voice.set()
+    if TTS_OUT:
+        return
+    import sounddevice as sd
     sd.stop()
 
 
@@ -1025,7 +1102,7 @@ def main():
     keys = S["hotkeys"] + (["the mod's key"] if S["mod_ws"] else [])
     log(f"ready. hold {' or '.join(keys)} and ask. backend={backend} model={S['model']}")
     threading.Thread(target=checklist_poller, daemon=True).start()
-    rec = Recorder()
+    rec = WavRecorder(WAV_IN) if WAV_IN else Recorder()
     while True:
         if hotkey_held(combos):
             pressed = time.time()
