@@ -14,7 +14,13 @@ It then:
   4. reads the answer in your headset (Edge voice) and shows it in the answer box: drawn in game by the ModDecoder
      mod when it is connected, and/or POSTed to an external overlay ("overlay" in settings.json) when one is running
 
-A quick tap of the key (shorter than half a second) while it is talking stops the voice.
+Pressing the key again stops the current question (its voice, and its answer if it's still coming) and a new
+question replaces it; a quick tap (under half a second) only cancels. While Claude works, the box shows what it's
+doing ("Checking recipes... 12 s"); after "time_limit" seconds it gives up, says so and restarts the session.
+Spoken commands that never need Claude: "got it" / "close that" (hide the answer), "pin that" (pin the last answer
+as a note in the corner; Claude shortens it to two lines), "that's wrong" (rate the last answer down).
+Every question is kept in work/history.jsonl (last ~50 per world; the mod's history screen shows them) and
+work/feedback.jsonl (question, answer, timings, outcome, ratings: material for an eval set).
 Checklists (checklist.py): "make a checklist for building a turbine" puts the steps on screen; "check off the
 casings" / "tick off step three" / "hide the checklist" work without Claude; steps that need items tick
 themselves off once your inventory has them (/mdinv polled every few seconds).
@@ -98,6 +104,12 @@ DEFAULTS = {
     "ae2_dim": "minecraft:overworld",
     "ae2_poll": 15,           # seconds between AE2 drive reads
     "checklist_speak": True,  # say "Checked off ..." when the inventory ticks a step
+    "time_limit": 45,         # seconds: an answer that takes longer is abandoned ("That took too long, ask again")
+    "tap_seconds": 0.45,      # a press shorter than this only cancels (stops the voice / the answer)
+    "history_keep": 50,       # questions kept per world in work/history.jsonl
+    "note_summary_timeout": 15,  # seconds to wait for Claude's two-line version of a pinned note
+    "fake_delay": 3,          # backend "fake" (tests): seconds before its canned answer
+    "fake_tool": "",          # backend "fake": pretend to use this tool first ("Bash", "WebSearch")
 }
 
 VK = {"XBUTTON1": 0x05, "XBUTTON2": 0x06, "MBUTTON": 0x04, "SCROLL": 0x91, "PAUSE": 0x13, "INSERT": 0x2D,
@@ -151,11 +163,17 @@ def _overlay_worker():
 threading.Thread(target=_overlay_worker, daemon=True).start()
 
 
-def overlay(state, q="", a=""):
-    """Shows the answer box: POSTs to the external overlay (if any) and sends the same state to connected mods."""
+def overlay(state, q="", a="", status=None, qid=None):
+    """Shows the answer box: POSTs to the external overlay (if any) and sends the same state to connected mods.
+    status: a progress line ("Checking recipes... 12 s"); qid: the question's id (pin / rate in the mod)."""
     if S["overlay"] and not WS_TEST:
         _overlay_q.put((S["overlay"], json.dumps({"state": state, "q": q, "a": a}).encode()))  # never blocks
-    MODS.send({"type": "assist", "state": state, "q": q, "a": a})
+    msg = {"type": "assist", "state": state, "q": q, "a": a}
+    if status:
+        msg["status"] = status
+    if qid:
+        msg["qid"] = qid
+    MODS.send(msg)
 
 
 def overlay_checklist(data):
@@ -194,6 +212,8 @@ class ModLink:
         self.state, self.state_at = None, 0.0      # last "state" snapshot from the mod
         self.inv, self.inv_tags, self.inv_at = None, {}, 0.0  # last inventory push
         self.inv_event = threading.Event()         # set on every inventory push (the checklist wakes up)
+        self.world = None       # {"key": "server:host:port" | "local:World name", "name": ...} from the mod
+        self.prefs = {}         # the mod's settings that concern the app: {"screenshot": bool, "world_state": bool}
         self.pending = {}       # request id -> [Event, reply]
         self.next_id = 0
         self.lock = threading.Lock()
@@ -246,6 +266,7 @@ class ModLink:
                 if self.primary is ws:
                     self.primary = None
                     self.inv, self.inv_tags, self.state, self.recipes = None, {}, None, None
+                    self.world, self.prefs = None, {}
             log("mod link: client disconnected")
 
     def _on_message(self, ws, msg):
@@ -258,8 +279,20 @@ class ModLink:
             with self.lock:
                 self.hello, self.primary = msg, ws
                 self.recipes = msg.get("recipes")
+                self.world = msg.get("world")
+                self.prefs = msg.get("prefs") or {}
             log(f"mod link: hello from Minecraft {msg.get('mc')} with {len(msg.get('mods') or [])} mods"
                 f" (recipes: {self.recipes or 'none'})")
+        elif kind == "world":
+            self.world = msg if msg.get("key") else None
+            log(f"mod link: world {self.world_key()}")
+        elif kind == "prefs":
+            self.prefs = {k: v for k, v in msg.items() if k != "type"}
+            log(f"mod link: prefs {self.prefs}")
+        elif kind in ("ask", "dismiss", "pin", "rate", "history_req", "history_delete"):
+            def reply(m, ws=ws):
+                self.send_to(ws, m)
+            threading.Thread(target=_on_mod_event, args=(kind, msg, reply), daemon=True).start()
         elif kind == "caps":
             self.recipes = msg.get("recipes")
             log(f"mod link: recipe source {self.recipes or 'none'}")
@@ -275,6 +308,21 @@ class ModLink:
             if p:
                 p[1] = msg
                 p[0].set()
+
+    def world_key(self):
+        return (self.world or {}).get("key") or "unknown"
+
+    def send_to(self, ws, msg):
+        if self.loop is None:
+            return
+        data = json.dumps(msg)
+
+        async def go():
+            try:
+                await ws.send(data)
+            except Exception:
+                pass
+        asyncio.run_coroutine_threadsafe(go(), self.loop)
 
     def connected(self):
         with self.lock:
@@ -597,6 +645,9 @@ def add_world(shot):
     """Starts the world lookup next to the recording; handle() waits for it (at most 2 s).
     With the mod connected: its state snapshot (sent with the key press) and inventory. Otherwise /mdlook."""
     shot["world_done"] = threading.Event()
+    if MODS.connected() and MODS.prefs.get("world_state") is False:
+        shot["world_done"].set()  # turned off in the mod's settings: no world data at all
+        return
     if MODS.connected():
         def from_mod():
             t = time.time()
@@ -625,11 +676,14 @@ def add_world(shot):
 def message_content(question, shot):
     """The user message: both images, any world info, then the question."""
     blocks = []
-    for p in shot["images"]:
+    for p in shot.get("images") or []:
         blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                    "data": base64.standard_b64encode(p.read_bytes()).decode()}})
-    text = ("Image 1: their whole game screen (shrunk). Image 2: a full-resolution close-up around their mouse "
-            "cursor, or the crosshair when no menu is open; read small text and item names there.\n")
+    if shot.get("images"):
+        text = ("Image 1: their whole game screen (shrunk). Image 2: a full-resolution close-up around their mouse "
+                "cursor, or the crosshair when no menu is open; read small text and item names there.\n")
+    else:
+        text = "No screenshot this time (they turned screenshots off in the mod's settings).\n"
     if shot.get("world"):
         src = ("the game (the ModDecoder mod: what their client knows)" if shot.get("world_source") == "mod"
                else "the server")
@@ -753,8 +807,9 @@ class LiveTranscript:
     """While the key is held, re-transcribes what's been said so far and shows it in the answer box.
     The final, full transcription after you let go is still the one that gets asked."""
 
-    def __init__(self, rec):
+    def __init__(self, rec, job=None):
         self.rec = rec
+        self.job = job
         self.done = threading.Event()
         self.text = ""
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -774,7 +829,8 @@ class LiveTranscript:
                 return
             if text and not self.done.is_set():
                 self.text = text
-                overlay("listening", text)
+                if self.job is None or self.job.live():
+                    overlay("listening", text, qid=self.job.id if self.job else None)
 
     def stop(self):
         self.done.set()
@@ -887,6 +943,7 @@ class CliSession:
     """
 
     def __init__(self, name="claude", system=None, effort=None, system_file="system.txt", tools=(), allowed=None):
+        self.in_use = False     # mid-answer (a cancelled question kills the session then)
         self.p = None
         self.count = 0
         self.lock = threading.Lock()
@@ -927,6 +984,7 @@ class CliSession:
             if self.p is None or self.p.poll() is not None or self.count >= S.get("cli_max_questions", 15):
                 self._start()
             self.count += 1
+            self.in_use = True
             msg = {"type": "user", "message": {"role": "user",
                                                "content": content or message_content(question, shot)}}
             p = self.p
@@ -945,8 +1003,12 @@ class CliSession:
                         e = ev.get("event", {})
                         d = e.get("delta", {})
                         if e.get("type") == "content_block_delta" and d.get("type") == "text_delta":
+                            ACTIVITY.pop("tool", None)
                             streamed.append(d["text"])
                             on_text(d["text"])
+                        elif e.get("type") == "content_block_start" and \
+                                (e.get("content_block") or {}).get("type") in ("tool_use", "server_tool_use"):
+                            ACTIVITY["tool"] = e["content_block"].get("name") or "a tool"  # progress in the box
                     elif ev.get("type") == "assistant":  # a whole message: log the commands Claude runs
                         for blk in (ev.get("message") or {}).get("content") or []:
                             if isinstance(blk, dict) and blk.get("type") == "tool_use":
@@ -963,10 +1025,14 @@ class CliSession:
                         return text
             finally:
                 watchdog.cancel()
+                self.in_use = False
             self.p = None
             log(f"{self.name} session ended mid-answer")
             on_text("Sorry, Claude didn't answer. Ask again.")
             return ""
+
+
+ACTIVITY = {}  # {"tool": name} while Claude is using a tool (the box shows "Checking recipes... 12 s")
 
 
 # The answer session may run only the recipe lookup (recipes.py, the pack's real recipes: what JEI shows).
@@ -1040,6 +1106,9 @@ def ask_cli(question, shot, on_text=lambda t: None):
 
 
 from checklist import Checklist, SpokenFilter, parse_inv, split_answer  # noqa: E402
+from history import Feedback, History, local_command, new_id  # noqa: E402
+HISTORY = History(WORK / "history.jsonl", keep=int(S.get("history_keep", 50)))
+FEEDBACK = Feedback(WORK / "feedback.jsonl")
 CHECK = Checklist(WORK / "checklist.json", overlay_checklist, log)
 
 
@@ -1158,7 +1227,24 @@ def use_api():
     return S["backend"] == "api" or (S["backend"] == "auto" and _have_api_key())
 
 
+def ask_fake(question, shot, on_text):
+    """backend "fake" (tests): no Claude. Optionally "uses a tool", waits fake_delay seconds, then streams a canned
+    answer in a few pieces, like the real session."""
+    if S.get("fake_tool"):
+        on_text("Let me check. ")
+        ACTIVITY["tool"] = S["fake_tool"]
+    time.sleep(float(S.get("fake_delay", 3)))
+    ACTIVITY.pop("tool", None)
+    a = f"This is the fake backend. You asked: {question.rstrip('?.!')}. Nothing was sent to Claude."
+    for i in range(0, len(a), 24):
+        on_text(a[i:i + 24])
+        time.sleep(0.05)
+    return ("Let me check. " if S.get("fake_tool") else "") + a
+
+
 def ask(question, shot, on_text):
+    if S["backend"] == "fake":
+        return ask_fake(question, shot, on_text)
     if use_api():
         a = ask_api(question, shot)
         on_text(a)
@@ -1168,7 +1254,6 @@ def ask(question, shot, on_text):
 
 # ---------- voice ----------
 
-_stop_voice = threading.Event()
 
 
 def _synth(text):
@@ -1201,16 +1286,20 @@ class Voice:
         import re
         self.re = re
         self.buf = ""
-        self.first_at = None
+        self.first_at = None      # first audio ready to play
+        self.first_queued = None  # first sentence handed to the synthesizer
+        self.last_feed = time.time()
         self.text_q = queue.Queue()
         self.audio_q = queue.Queue()
-        _stop_voice.clear()
+        self.stop = threading.Event()  # its own: a newer voice must not revive a stopped one
+        VOICES.add(self)
         threading.Thread(target=self._make, daemon=True).start()
         self.player = threading.Thread(target=self._play, daemon=True)
         self.player.start()
 
     def feed(self, delta):
         self.buf += delta
+        self.last_feed = time.time()
         while True:
             m = self.re.search(r"[.!?](\s+)", self.buf)
             if not m:
@@ -1220,7 +1309,15 @@ class Voice:
 
     def say(self, sentence):
         if sentence.strip():
+            self.first_queued = self.first_queued or time.time()
             self.text_q.put(sentence.strip())
+
+    def flush_if_idle(self, seconds):
+        """A sentence that ends the text so far is said once no more text came for `seconds` (Claude paused to
+        use a tool): it would otherwise wait for the next sentence to start."""
+        if self.buf.rstrip().endswith((".", "!", "?")) and time.time() - self.last_feed >= seconds:
+            self.say(self.buf)
+            self.buf = ""
 
     def finish(self):
         self.say(self.buf)
@@ -1232,7 +1329,7 @@ class Voice:
 
     def _make(self):
         while (t := self.text_q.get()) is not None:
-            if _stop_voice.is_set():
+            if self.stop.is_set():
                 break
             try:
                 self.audio_q.put(_synth(t))
@@ -1245,7 +1342,7 @@ class Voice:
         device = _device("output", S["speaker"])
         saved = []
         while (x := self.audio_q.get()) is not None:
-            if _stop_voice.is_set():
+            if self.stop.is_set():
                 break
             data, sr = x
             self.first_at = self.first_at or time.time()
@@ -1257,6 +1354,7 @@ class Voice:
                 continue
             sd.play(data, sr, device=device)
             sd.wait()
+        VOICES.discard(self)
         if TTS_OUT and saved:
             import numpy as np
             import soundfile as sf
@@ -1279,8 +1377,13 @@ def speak(text):
     v.wait()
 
 
+VOICES = set()
+
+
 def stop_speaking():
-    _stop_voice.set()
+    for v in list(VOICES):
+        v.stop.set()
+        v.text_q.put(None)  # wake its threads
     if TTS_OUT:
         return
     import sounddevice as sd
@@ -1289,62 +1392,345 @@ def stop_speaking():
 
 # ---------- main ----------
 
-busy = threading.Lock()
+busy = threading.Lock()  # held while a question is answered or a checklist line is spoken
 
 
-def handle(audio_or_text, shot, partial=""):
-    with busy:
-        t0 = time.time()
-        if isinstance(audio_or_text, str):
-            q = audio_or_text
+class Job:
+    """One question. A newer question, a tap of the key, or the time limit cancels it: its voice stops, its Claude
+    answer is abandoned (the session is restarted), and nothing it does afterwards reaches the box."""
+    lock = threading.Lock()
+    current = None
+
+    def __init__(self, source="voice"):
+        self.id = new_id()
+        self.source = source
+        self.cancelled = threading.Event()
+        self.reason = None
+        self.phase = "listening"
+        self.t_up = time.time()
+        self.timings = {}
+        with Job.lock:
+            Job.current = self
+
+    def live(self):
+        return Job.current is self and not self.cancelled.is_set()
+
+    def show(self, state, q="", a="", status=None):
+        if self.live():
+            overlay(state, q, a, status=status, qid=self.id)
+
+
+def cancel_current(reason):
+    """Stops whatever the current question is doing. Returns True if there was something to stop."""
+    with Job.lock:
+        job = Job.current
+    stop_speaking()
+    if not job or job.cancelled.is_set() or job.phase == "done":
+        return False
+    job.reason = reason
+    job.cancelled.set()
+    log(f"cancelled ({reason}) during {job.phase}")
+    if job.phase == "claude":
+        _abandon_sessions()
+    return True
+
+
+def _abandon_sessions():
+    """Kills the Claude CLI sessions that are mid-answer (an abandoned answer never shows up later) and opens fresh
+    ones in the background, so the next question doesn't wait for the start-up."""
+    for s in (CLI, SEARCH_CLI):
+        if s.in_use:
+            s.close()
+            threading.Thread(target=s.warm, daemon=True).start()
+
+
+TOOL_STATUS = {"Bash": "Checking recipes", "WebSearch": "Searching the web", "WebFetch": "Reading a web page"}
+
+
+def _status(elapsed):
+    tool = ACTIVITY.get("tool")
+    return f"{TOOL_STATUS.get(tool, 'Using ' + tool) if tool else 'Thinking'}... {int(elapsed)} s"
+
+
+def handle(job, audio_or_text, shot, partial=""):
+    """Answers one question (spoken audio or typed text) unless it is cancelled on the way."""
+    if not busy.acquire(timeout=15):  # the previous question is unwinding (it was cancelled: normally < 1 s)
+        log("previous question didn't let go in 15 s; dropped this one")
+        return
+    try:
+        _handle(job, audio_or_text, shot, partial)
+    except Exception as e:
+        log("question failed:", repr(e))
+    finally:
+        if job.phase != "done":
+            job.phase = "done"
+        busy.release()
+
+
+def _handle(job, audio_or_text, shot, partial):
+    t0 = time.time()
+    if job.cancelled.is_set():
+        return
+    if isinstance(audio_or_text, str):
+        q = audio_or_text.strip()
+    else:
+        job.phase = "whisper"
+        job.show("thinking", partial or "...", status="Listening back...")
+        q = transcribe(audio_or_text, cancel=job.cancelled)
+        if q is None or job.cancelled.is_set():
+            return
+    job.timings["whisper"] = round(time.time() - t0, 2)
+    if len(q) < 3:
+        job.show("hide")
+        log("heard nothing")
+        return
+    log("Q:", q)
+    job.q = q
+    world = MODS.world_key()
+
+    # ---- commands that never need Claude
+    cmd = local_command(q)
+    if cmd:
+        job.phase = "local"
+    if cmd == "dismiss":
+        log("dismissed by voice")
+        job.show("hide")
+        return
+    if cmd == "pin":
+        pin_answer(None, say=True)
+        return
+    if cmd == "wrong":
+        last = HISTORY.last(world)
+        if last:
+            rate(last["id"], -1, "voice")
+            job.show("answer", q, "Noted: that answer is marked wrong.")
+            speak("Noted.")
         else:
-            overlay("thinking", partial or "...")  # keep the live words up while the final pass runs
-            q = transcribe(audio_or_text)
-        if len(q) < 3:
-            overlay("hide")
-            log("heard nothing")
-            return
-        log("Q:", q)
-        overlay("thinking", q)
-        quick = CHECK.local(q)
-        if quick:
-            log(f"checklist ({time.time() - t0:.1f}s):", quick)
-            overlay("answer", q, quick)
-            history.append((q, quick))
+            speak("There's no answer to mark.")
+        return
+    job.show("thinking", q, status="Thinking... 0 s")
+    quick = CHECK.local(q)
+    if quick:
+        log(f"checklist ({time.time() - t0:.1f}s):", quick)
+        job.show("answer", q, quick)
+        _remember(job, world, q, quick, "local")
+        if job.live():
             speak(quick)
-            return
-        if shot.get("world_done"):
-            shot["world_done"].wait(2)  # started at key press, normally long done
-        t1 = time.time()
-        voice = Voice()
-        shown = []
+        return
 
-        def spoken(delta):
-            voice.feed(delta)
-            shown.append(delta)
-            overlay("answer", q, "".join(shown))
-        filt = SpokenFilter(spoken)  # the @@CHECKLIST line is acted on, never read out
+    # ---- Claude, in a worker thread so this one can cancel it, time it out and report progress
+    if shot.get("world_done"):
+        shot["world_done"].wait(2)  # started at key press, normally long done
+    if job.cancelled.is_set():
+        return
+    t1 = time.time()
+    job.phase = "claude"
+    ACTIVITY.clear()
+    voice = Voice()
+    shown = []
+
+    def spoken(delta):
+        if not job.live():
+            return  # an abandoned answer never reaches the voice or the box
+        if not shown:
+            job.timings["first_text"] = round(time.time() - t0, 2)
+        voice.feed(delta)
+        shown.append(delta)
+        job.show("answer", q, "".join(shown), status=None)
+    filt = SpokenFilter(spoken)  # the @@CHECKLIST line is acted on, never read out
+    result = {}
+    done = threading.Event()
+
+    def work():
         try:
-            a = ask(q, shot, filt.feed)
+            result["a"] = ask(q, shot, filt.feed)
         except Exception as e:
-            log("ask failed:", repr(e))
-            a = "Sorry, that failed. Check the assistant window."
-            voice.feed(a)
-        filt.finish()
-        voice.finish()
-        a, ops = split_answer(a)
-        if ops:
-            try:
-                log("checklist:", ", ".join(CHECK.apply(ops)) or "no change")
-            except Exception as e:
-                log("checklist ops failed:", repr(e), ops)
-        t2 = time.time()
-        log(f"A ({t1 - t0:.1f}s whisper, {t2 - t1:.1f}s claude):", a)
-        history.append((q, a))
-        overlay("answer", q, a)
-        voice.wait()
-        first = f"{voice.first_at - t0:.1f}s" if voice.first_at else "never"
-        log(f"voice started {first} after letting go, done after {time.time() - t0:.1f}s")
+            result["error"] = e
+        finally:
+            done.set()
+    threading.Thread(target=work, daemon=True).start()
+    limit = float(S.get("time_limit") or 0)
+    last_status = 0.0
+    while not done.wait(0.1):
+        elapsed = time.time() - t1
+        if job.cancelled.is_set():
+            if done.is_set():
+                break  # it finished just as they pressed: handled below
+            _remember(job, world, q, "".join(shown), "cancelled: " + (job.reason or "?"), feedback_only=True)
+            return
+        if limit and elapsed > limit:
+            job.cancelled.set()
+            job.reason = "time limit"
+            log(f"time limit: no answer after {limit:.0f} s; restarting the Claude session")
+            _abandon_sessions()
+            stop_speaking()
+            msg = "That took too long, ask again."
+            overlay("answer", q, msg, qid=job.id)
+            _remember(job, world, q, "".join(shown), "timeout", feedback_only=True)
+            speak(msg)
+            return
+        voice.flush_if_idle(0.35)  # "Let me check the recipes." is said now, not after the lookup
+        if time.time() - last_status >= 1.0:
+            last_status = time.time()
+            if shown and not ACTIVITY.get("tool"):
+                continue  # text is streaming: the box shows it
+            job.show("answer" if shown else "thinking", q, "".join(shown), status=_status(elapsed))
+    if job.cancelled.is_set():
+        if result.get("a") and job.reason != "time limit":
+            # the whole answer was already on screen when the key went down: keep it in history and feedback
+            a, _ = split_answer(result["a"])
+            history.append((q, a))
+            job.timings["claude"] = round(time.time() - t1, 2)
+            _remember(job, world, q, a, "answered (then interrupted)")
+            log(f"A (interrupted after it was shown):", a)
+        return
+    a = result.get("a")
+    if "error" in result:
+        log("ask failed:", repr(result["error"]))
+        a = "Sorry, that failed. Check the assistant window."
+        voice.feed(a)
+    filt.finish()
+    voice.finish()
+    a, ops = split_answer(a or "")
+    if ops:
+        try:
+            log("checklist:", ", ".join(CHECK.apply(ops)) or "no change")
+        except Exception as e:
+            log("checklist ops failed:", repr(e), ops)
+    t2 = time.time()
+    job.timings["claude"] = round(t2 - t1, 2)
+    log(f"A ({t1 - t0:.1f}s whisper, {t2 - t1:.1f}s claude):", a)
+    history.append((q, a))
+    job.show("answer", q, a)
+    job.phase = "speaking"
+    _remember(job, world, q, a, "answered", voice=voice)
+    voice.wait()
+    job.phase = "done"
+    if voice.first_at:
+        job.timings["first_audio"] = round(voice.first_at - t0, 2)
+    first = f"{voice.first_at - t0:.1f}s" if voice.first_at else "never"
+    log(f"voice started {first} after letting go (first text {job.timings.get('first_text', '-')}s, "
+        f"first sentence queued {voice.first_queued - t0 if voice.first_queued else 0:.1f}s), "
+        f"done after {time.time() - t0:.1f}s")
+    FEEDBACK.add(type="timings", id=job.id, timings=job.timings)
+
+
+def _remember(job, world, q, a, outcome, feedback_only=False, voice=None):
+    if not feedback_only and a:
+        HISTORY.add(world, job.id, q, a)
+        LAST["id"] = job.id
+    FEEDBACK.add(type="answer", id=job.id, world=world, q=q, a=a, outcome=outcome, source=job.source,
+                 timings=dict(job.timings), backend=S["backend"], model=S["model"])
+
+
+LAST = {"id": None}  # the last answered question's id (what "pin that" pins)
+
+
+def rate(qid, value, source):
+    if qid and HISTORY.rate(qid, value):
+        FEEDBACK.add(type="rating", id=qid, value=value, source=source)
+        log(f"rated {qid} {'+1' if value > 0 else '-1'} ({source})")
+        return True
+    return False
+
+
+NOTE_SYSTEM = ("You turn a Minecraft co-pilot's spoken answer into a pinned note for the corner of the screen. "
+               "Reply with the note only: at most two short lines, under 90 characters in total, keeping the "
+               "concrete facts (items, counts, steps). No markdown, no quotes.")
+NOTES_CLI = None
+
+
+def summarize(q, a, timeout):
+    """A note of at most two short lines, or None if it isn't quick."""
+    prompt = f"Question: {q}\nAnswer: {a}"
+    out = {}
+
+    def run():
+        global NOTES_CLI
+        try:
+            if S["backend"] == "fake":
+                time.sleep(float(S.get("fake_delay", 2)) / 4)
+                out["t"] = " ".join(a.split()[:12])
+            elif use_api():
+                import anthropic
+                resp = anthropic.Anthropic().messages.create(
+                    model=S["model"], max_tokens=200, system=NOTE_SYSTEM, output_config={"effort": "low"},
+                    messages=[{"role": "user", "content": prompt}])
+                out["t"] = " ".join(b.text for b in resp.content if b.type == "text").strip()
+            else:
+                if NOTES_CLI is None:
+                    NOTES_CLI = CliSession("notes", system=lambda: NOTE_SYSTEM, effort="low",
+                                           system_file="system_notes.txt")
+                out["t"] = NOTES_CLI.ask(prompt, None, lambda t: None, content=[{"type": "text", "text": prompt}])
+        except Exception as e:
+            log("note summary failed:", repr(e))
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(timeout)
+    text = (out.get("t") or "").strip()
+    lines = [l.strip() for l in text.splitlines() if l.strip()][:2]
+    return "\n".join(lines) if lines and len(" ".join(lines)) <= 160 else None
+
+
+def pin_answer(qid, say=False, q=None, a=None):
+    """Pins an answer as a note in the mod's corner: the full answer at once, then Claude's two-line summary."""
+    item = HISTORY.get(qid) if qid else HISTORY.get(LAST["id"]) or HISTORY.last(MODS.world_key())
+    if not item and a:
+        item = {"id": qid or new_id(), "q": q or "", "a": a}
+    if not item:
+        if say:
+            speak("There's nothing to pin yet.")
+        return
+    nid = item["id"]
+    MODS.send({"type": "note", "action": "add", "id": nid, "q": item["q"], "text": item["a"]})
+    overlay("hide")
+    log(f"pinned {nid}")
+    if say:
+        threading.Thread(target=speak, args=("Pinned.",), daemon=True).start()
+    short = summarize(item["q"], item["a"], float(S.get("note_summary_timeout", 15)))
+    if short:
+        MODS.send({"type": "note", "action": "update", "id": nid, "text": short})
+        log(f"note {nid} summarised: {short!r}")
+    else:
+        log(f"note {nid}: no quick summary, kept the full answer")
+    FEEDBACK.add(type="pin", id=nid, note=short or item["a"])
+
+
+# ---------- messages from the mod (each runs in its own thread) ----------
+
+def start_question(text, source):
+    """A typed question (the mod's text box or /moddecoder ask): same path as a spoken one."""
+    cancel_current("new question")
+    job = Job(source)
+    shot = take_screenshot()
+    add_world(shot)
+    handle(job, text, shot)
+
+
+def _on_mod_event(kind, msg, reply):
+    if kind == "ask" and str(msg.get("text", "")).strip():
+        start_question(str(msg["text"]), "typed")
+    elif kind == "dismiss":
+        cancel_current("dismissed")  # a dismissed answer that is still coming doesn't pop back up
+        overlay("hide")
+    elif kind == "pin":
+        pin_answer(msg.get("qid"), q=msg.get("q"), a=msg.get("a"))
+    elif kind == "rate":
+        qid = msg.get("qid") or LAST["id"]
+        if not rate(qid, 1 if (msg.get("value") or 0) > 0 else -1, msg.get("source", "key")):
+            log("rate: no such answer", qid)
+    elif kind == "history_req":
+        reply({"type": "history", "rid": msg.get("rid"), "world": MODS.world_key(),
+               "items": HISTORY.for_world(MODS.world_key(), int(msg.get("limit") or 50))})
+    elif kind == "history_delete":
+        HISTORY.delete(msg.get("qid"))
+
+
+def take_screenshot():
+    """The game screenshot, unless the mod's settings say not to send one."""
+    if MODS.connected() and MODS.prefs.get("screenshot") is False:
+        return {"images": [], "world": None, "minecraft": True, "no_screenshot": True}
+    return screenshot()
 
 
 def ws_test():
@@ -1384,7 +1770,7 @@ def main():
         if "--world" in sys.argv:  # pretend Minecraft is open, to test the lookup
             shot["minecraft"] = True
         add_world(shot)
-        handle(q, shot)
+        handle(Job("typed"), q, shot)
         import sounddevice as sd
         sd.wait()
         return
@@ -1396,34 +1782,38 @@ def main():
     if S["live_transcript"]:
         transcribe(np.zeros(1600, dtype="float32"), model=S["live_whisper_model"])
     _synth("Ready.")
-    if not use_api():
+    if not use_api() and S["backend"] != "fake":
         CLI.warm()  # open the Claude session now so the first question doesn't pay for it
         threading.Thread(target=SEARCH_CLI.warm, daemon=True).start()  # and the web-search one
-    backend =S["backend"] if S["backend"] != "auto" else ("api" if _have_api_key() else "cli")
+    backend = S["backend"] if S["backend"] != "auto" else ("api" if _have_api_key() else "cli")
     keys = S["hotkeys"] + (["the mod's key"] if S["mod_ws"] else [])
-    log(f"ready. hold {' or '.join(keys)} and ask. backend={backend} model={S['model']}")
+    log(f"ready. hold {' or '.join(keys)} and ask. backend={backend} model={S['model']} "
+        f"time limit {S.get('time_limit')} s")
     threading.Thread(target=checklist_poller, daemon=True).start()
     rec = WavRecorder(WAV_IN) if WAV_IN else Recorder()
     while True:
         if hotkey_held(combos):
             pressed = time.time()
-            stop_speaking()
-            shot = screenshot()
+            # any press stops the current question: its voice, and its answer if it's still coming
+            cancel_current("key pressed")
+            job = Job("voice")
+            shot = take_screenshot()
             add_world(shot)
             rec.start()
-            overlay("listening")
-            live = LiveTranscript(rec) if S["live_transcript"] and not busy.locked() else None
+            overlay("listening", qid=job.id)
+            live = LiveTranscript(rec, job) if S["live_transcript"] else None
             while hotkey_held(combos):
                 time.sleep(0.02)
             audio = rec.stop()
             partial = live.stop() if live else ""
-            if time.time() - pressed < 0.45:
-                overlay("hide")  # a tap only stops the voice
+            job.t_up = time.time()
+            if job.t_up - pressed < float(S.get("tap_seconds", 0.45)):
+                job.cancelled.set()
+                job.phase = "done"
+                log("tap: cancelled, box hidden")
+                overlay("hide")
                 continue
-            if busy.locked():
-                log("still answering the last one; ignored")
-                continue
-            threading.Thread(target=handle, args=(audio, shot, partial), daemon=True).start()
+            threading.Thread(target=handle, args=(job, audio, shot, partial), daemon=True).start()
         time.sleep(0.02)
 
 
