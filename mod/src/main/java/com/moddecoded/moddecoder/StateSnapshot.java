@@ -36,9 +36,16 @@ final class StateSnapshot {
 
     private StateSnapshot() {}
 
+    static final int NEARBY_RADIUS = 4;
+    static final int NEARBY_MAX = 12;
+
     static JsonObject build(Minecraft mc) {
         JsonObject o = new JsonObject();
         o.addProperty("type", "state");
+        if (!ModDecoderConfig.get(ModDecoderConfig.SEND_WORLD_STATE)) {
+            o.addProperty("disabled", true); // turned off in the mod's settings
+            return o;
+        }
         LocalPlayer player = mc.player;
         if (player == null || mc.level == null) {
             o.addProperty("in_world", false);
@@ -46,6 +53,7 @@ final class StateSnapshot {
             return o;
         }
         o.addProperty("in_world", true);
+        o.add("world", WorldKey.json(mc));
         BlockPos pos = player.blockPosition();
         o.addProperty("dimension", mc.level.dimension().identifier().toString());
         o.addProperty("biome", mc.level.getBiome(pos).unwrapKey().map(k -> k.identifier().toString()).orElse("?"));
@@ -67,6 +75,24 @@ final class StateSnapshot {
         if (screen != null) {
             o.add("screen", screen);
         }
+        o.add("nearby", nearby(mc, pos));
+        return o;
+    }
+
+    /** Distinct non-air blocks within NEARBY_RADIUS of the player, most first: {id: count} (at most NEARBY_MAX). */
+    private static JsonObject nearby(Minecraft mc, BlockPos center) {
+        Map<String, Integer> counts = new java.util.HashMap<>();
+        BlockPos a = center.offset(-NEARBY_RADIUS, -NEARBY_RADIUS, -NEARBY_RADIUS);
+        BlockPos b = center.offset(NEARBY_RADIUS, NEARBY_RADIUS, NEARBY_RADIUS);
+        for (BlockPos p : BlockPos.betweenClosed(a, b)) {
+            BlockState st = mc.level.getBlockState(p);
+            if (!st.isAir()) {
+                counts.merge(BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString(), 1, Integer::sum);
+            }
+        }
+        JsonObject o = new JsonObject();
+        counts.entrySet().stream().sorted((x, y) -> y.getValue() - x.getValue()).limit(NEARBY_MAX)
+                .forEach(e -> o.addProperty(e.getKey(), e.getValue()));
         return o;
     }
 
@@ -85,6 +111,12 @@ final class StateSnapshot {
         if (props.size() > 0) {
             b.add("state", props);
         }
+        JsonObject around = new JsonObject(); // what's beside it, so "what is next to it" isn't guessed from pixels
+        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+            BlockState n = mc.level.getBlockState(p.relative(d));
+            around.addProperty(d.getName(), BuiltInRegistries.BLOCK.getKey(n.getBlock()).toString());
+        }
+        b.add("neighbors", around);
         BlockEntity be = mc.level.getBlockEntity(p);
         if (be != null) {
             b.addProperty("block_entity", BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType()) + "");

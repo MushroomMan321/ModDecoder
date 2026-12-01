@@ -40,7 +40,8 @@ final class InventoryWatcher {
 
     /** Client tick. */
     static void tick(Minecraft mc) {
-        if (mc.player == null || !AppLink.INSTANCE.isConnected()) {
+        if (mc.player == null || !AppLink.INSTANCE.isConnected()
+                || !ModDecoderConfig.get(ModDecoderConfig.SEND_WORLD_STATE)) {
             last = new int[0];
             return;
         }

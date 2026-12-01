@@ -61,6 +61,7 @@ python assist.py
 | `python assist.py --settings <file> --wav-in <file.wav> --tts-out <file.wav>` | The full app, but the push-to-talk key "hears" the WAV (fed in at real time) instead of the mic, and the spoken answer is written to a file instead of played. `--settings` reads a separate settings file and never writes it. |
 | `python tools/make_wav.py "How do I ...?" q.wav` | Speaks a test question into a WAV with Edge TTS. |
 | `python tools/e2e_drive.py --out ../test-output --size 1280x720` | Against a running dev client and app: focuses the game, holds the real Home key (SendInput), and screenshots the window at idle, Listening, Thinking, answer and after the box hides. Timings go to `e2e-events.json`. |
+| `python tools/test_step3.py` | Offline checks for cancelling, progress, the time limit (a slow fake backend), pin and dismiss, history, ratings and typed questions. It runs the real `assist.py` with WAV input and a fake mod. |
 | `python tools/test_step2.py` | Runs the offline checks of the mod link (state, inventory pushes, tag counts, recipes through `recipes.py`, fallbacks) against a fake mod on spare ports. |
 | `python tools/rcon.py --password-file <server.properties> "give Dev minecraft:cobblestone 3"` | Sends server commands to a dev server that has RCON on 127.0.0.1, for setting up test worlds. The password is read from the file, never passed on the command line. |
 | `python tools/idle.py --min 600` | Checks that nobody has used the PC for 10 minutes. `e2e_drive.py --idle-guard 600` checks this before every key it sends, and `--post-keys --printwindow` drive a game window that can't be brought to the front. |
@@ -68,6 +69,66 @@ python assist.py
 
 Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
 `mod/run/client` and joins that server directly. Both folders are gitignored.
+
+## In game
+
+**Keys.** These are under Controls > Key Binds > ModDecoder. Only push-to-talk is bound by default.
+
+| Key | What it does |
+|---|---|
+| Push to talk (Home) | Hold it and ask. Pressing it again stops the current question (its voice, and its answer if it's still coming) and asks the new one. A quick tap only cancels. |
+| Close the answer | Hides the answer box and stops the voice. |
+| Pin the answer as a note | Pins the last answer in a corner. The app swaps in Claude's two-line version a few seconds later. |
+| Open history and notes | Opens this world's last ~50 questions (Pin / Copy / Good / Wrong / Delete) and the pinned notes (Remove). |
+| Type a question | Opens a text box instead of using your voice. |
+| Rate the answer: good / wrong | Rates the last answer (saved in `work/feedback.jsonl`). |
+| Collapse / expand the checklist | Switches between the full checklist and one line ("Piston 4/5"). |
+
+**Commands.**
+- `/moddecoder ask <question>`
+- `/moddecoder history`
+- `/moddecoder notes`
+- `/moddecoder config`
+
+**Spoken commands that never call Claude.**
+- "got it", "close that", "thanks": hide the answer.
+- "pin that": pin the last answer as a note.
+- "that's wrong": rate the last answer down.
+
+**While Claude works,** the box shows what it's doing ("Checking recipes... 12 s", "Searching the web... 20 s"). After `"time_limit"` seconds (45 by default), it says "That took too long, ask again" and restarts the Claude session.
+
+**On screen.**
+- **Answer box:** top centre by default.
+- **Checklist panel:** top left by default. It shows ticks and counts ("0/4", "Steel Ingot 87/140"). Set to top right, it shares space with vanilla's toasts, which cover it. With an inventory or other container screen open, clicking its title collapses it. Clicking a step opens JEI's recipes for that item (only when JEI is installed).
+- **Pinned notes:** bottom right by default. They are small and see-through, and saved per world in `config/moddecoder/notes/`.
+- **Spacing:** panels that share a corner stack. All of them keep clear of the answer box, the hotbar row and the status effect icons.
+
+**Settings.** These are under Mods > ModDecoder > Config, or `/moddecoder config`. The screen also shows whether the app is connected.
+- App address, and how often to retry the connection.
+- Answer box: on/off, position, width and opacity, and how long an answer stays up.
+- Notes: on/off, corner and opacity.
+- Checklist: on/off, corner, and collapsed or expanded.
+- What the app may use: a screenshot with each question, and world state (looked-at block, nearby blocks, inventory).
+
+**App settings** (`app/settings.json`; see `settings.example.json`):
+
+| Setting | What it controls |
+|---|---|
+| `backend`, `model`, `effort` | Which Claude backend and model answer |
+| `voice`, `speaker`, `mic` | The voice, and which output and input devices to use |
+| `whisper_model`, `live_transcript`, `live_whisper_model` | Speech recognition |
+| `hotkeys` | Global push-to-talk keys (`[]` = only the mod's key) |
+| `time_limit` | Seconds before an answer is abandoned |
+| `tap_seconds` | How short a press must be to only cancel |
+| `history_keep` | Questions kept per world |
+| `note_summary_timeout` | How long to wait for a pinned note's two-line summary |
+| `overlay` | External answer box (`""` = off) |
+| `mod_ws`, `tools_port` | The mod's WebSocket address and the recipes endpoint port |
+| `world_ssh`, `world_rcon`, `player` | Optional server-side world data |
+| `checklist_*`, `ae2_*` | Checklist polling and announcements, AE2 drive counting |
+| `fake_delay`, `fake_tool` | Only for `backend: "fake"` (tests) |
+
+**Files.** `work/history.jsonl` keeps the last 50 questions per world (keyed by the server address or world name the mod sends). `work/feedback.jsonl` records every question with its answer, timings (whisper, first text, first audio, Claude), outcome (answered / cancelled / timeout) and ratings. That is material for a future eval set.
 
 ## What the mod reads (client side only)
 

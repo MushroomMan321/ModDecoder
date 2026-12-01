@@ -455,6 +455,8 @@ def format_state(st, inv=None):
         if b.get("contents"):
             line += "; contents: " + ", ".join(f"{n} {k}" for k, n in b["contents"].items())
         lines.append(line)
+        if b.get("neighbors"):
+            lines.append("beside that block: " + ", ".join(f"{d}={i}" for d, i in b["neighbors"].items()))
     e = st.get("entity")
     if e:
         hp = f", health {e['health']}/{e.get('max_health')}" if "health" in e else ""
@@ -471,6 +473,8 @@ def format_state(st, inv=None):
         lines.append(line)
     else:
         lines.append("open screen: none")
+    if st.get("nearby"):
+        lines.append("blocks within 4 of the player: " + ", ".join(f"{n} {k}" for k, n in st["nearby"].items()))
     if inv:
         top = sorted(inv.items(), key=lambda kv: -kv[1])[:40]
         lines.append("inventory: " + " ".join(f"{k}={n}" for k, n in top))
@@ -544,7 +548,8 @@ def _grab_window(hwnd):
         if not ctypes.windll.user32.PrintWindow(hwnd, mem.GetSafeHdc(), 3):  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
             return None
         img = Image.frombuffer("RGB", (w, h), bmp.GetBitmapBits(True), "raw", "BGRX", 0, 1)
-        return None if img.getextrema() == ((0, 0), (0, 0), (0, 0)) else img  # all black: not captured
+        # one flat colour (white or black): nothing was captured, e.g. the window is completely covered
+        return None if all(lo == hi for lo, hi in img.getextrema()) else img
     finally:
         win32gui.DeleteObject(bmp.GetHandle())
         mem.DeleteDC()
@@ -575,6 +580,11 @@ def screenshot():
         if game is not None:
             l, t = win32gui.ClientToScreen(hwnd, (0, 0))
             r, b = l + game.width, t + game.height
+    if game is None and hwnd and win32gui.GetForegroundWindow() != hwnd:
+        # the game window can't be captured and isn't in front: a crop of the screen would show other windows
+        log("no screenshot: the game window couldn't be captured and isn't in front")
+        return {"images": [], "world": None, "minecraft": True,
+                "no_screenshot": "the game window was covered by other windows, so it couldn't be captured"}
     if game is None:
         desk = ImageGrab.grab(all_screens=True).convert("RGB")
         vx, vy = win32api.GetSystemMetrics(76), win32api.GetSystemMetrics(77)  # virtual desktop origin
@@ -683,7 +693,8 @@ def message_content(question, shot):
         text = ("Image 1: their whole game screen (shrunk). Image 2: a full-resolution close-up around their mouse "
                 "cursor, or the crosshair when no menu is open; read small text and item names there.\n")
     else:
-        text = "No screenshot this time (they turned screenshots off in the mod's settings).\n"
+        text = (f"No screenshot this time ({shot.get('no_screenshot') or 'they turned screenshots off'}); "
+                "go by the game data.\n")
     if shot.get("world"):
         src = ("the game (the ModDecoder mod: what their client knows)" if shot.get("world_source") == "mod"
                else "the server")
@@ -1271,6 +1282,35 @@ def _synth(text):
     return sf.read(io.BytesIO(asyncio.run(go())), dtype="float32")
 
 
+def _synth_hedged(text, after=1.2):
+    """Edge TTS answers in ~0.4 s, but now and then a request stalls for ~5 s. If this one isn't back after `after`
+    seconds, a second identical request is started and whichever finishes first is used."""
+    done = threading.Event()
+    out = {}
+
+    def run(tag):
+        try:
+            r = _synth(text)
+            out.setdefault("audio", r)
+            out.setdefault("by", tag)
+        except Exception as e:
+            out.setdefault("errors", []).append(e)
+            if len(out["errors"]) < 2 and tag == "first" and not done.is_set():
+                return  # the hedge (or a retry below) may still succeed
+        done.set()
+
+    t0 = time.time()
+    threading.Thread(target=run, args=("first",), daemon=True).start()
+    if not done.wait(after):
+        threading.Thread(target=run, args=("hedge",), daemon=True).start()
+        done.wait(20)
+    if "audio" not in out:
+        raise (out.get("errors") or [TimeoutError("voice: no audio in 20 s")])[0]
+    if out["by"] == "hedge":
+        log(f"voice: first request stalled; the second one answered ({time.time() - t0:.1f}s)")
+    return out["audio"]
+
+
 def _sentences(text):
     import re
     parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
@@ -1332,7 +1372,7 @@ class Voice:
             if self.stop.is_set():
                 break
             try:
-                self.audio_q.put(_synth(t))
+                self.audio_q.put(_synth_hedged(t))
             except Exception as e:
                 log("voice failed:", repr(e))
         self.audio_q.put(None)
@@ -1729,7 +1769,8 @@ def _on_mod_event(kind, msg, reply):
 def take_screenshot():
     """The game screenshot, unless the mod's settings say not to send one."""
     if MODS.connected() and MODS.prefs.get("screenshot") is False:
-        return {"images": [], "world": None, "minecraft": True, "no_screenshot": True}
+        return {"images": [], "world": None, "minecraft": True,
+                "no_screenshot": "they turned screenshots off in the mod's settings"}
     return screenshot()
 
 

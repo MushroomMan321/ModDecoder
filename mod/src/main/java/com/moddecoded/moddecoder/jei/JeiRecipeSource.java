@@ -48,6 +48,13 @@ final class JeiRecipeSource implements RecipeSource {
     }
 
     @Override
+    public boolean showRecipes(ItemStack stack) {
+        IFocusFactory ff = runtime.getJeiHelpers().getFocusFactory();
+        runtime.getRecipesGui().show(ff.createFocus(RecipeIngredientRole.OUTPUT, VanillaTypes.ITEM_STACK, stack));
+        return true;
+    }
+
+    @Override
     public JsonArray recipesFor(ItemStack stack, int max) {
         IRecipeManager rm = runtime.getRecipeManager();
         IFocusFactory ff = runtime.getJeiHelpers().getFocusFactory();

@@ -12,6 +12,11 @@ public interface RecipeSource {
     /** The recipes that make {@code stack}, as JSON objects; at most {@code max}. Client thread only. */
     JsonArray recipesFor(ItemStack stack, int max);
 
+    /** Opens the recipe viewer's screen with the recipes that make {@code stack}; false if it can't. */
+    default boolean showRecipes(ItemStack stack) {
+        return false;
+    }
+
     /** Short name for logs and replies, e.g. "JEI". */
     String name();
 }

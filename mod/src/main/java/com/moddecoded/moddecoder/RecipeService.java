@@ -34,6 +34,12 @@ public final class RecipeService {
         AppLink.INSTANCE.send(caps);
     }
 
+    /** Opens the recipe viewer (JEI) on the recipes that make this item; false without one. */
+    static boolean showRecipes(ItemStack stack) {
+        RecipeSource s = source;
+        return s != null && s.showRecipes(stack);
+    }
+
     /** "JEI", or null without a recipe viewer. */
     static String sourceName() {
         RecipeSource s = source;

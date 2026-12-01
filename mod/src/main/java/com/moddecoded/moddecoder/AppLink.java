@@ -40,12 +40,57 @@ final class AppLink {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
     private volatile WebSocket socket;      // open connection, or null
+    private volatile String url;            // the URL it is connected (or connecting) to
     private boolean connecting;             // guarded by this
     private boolean started;                // guarded by this
     private int failures;                   // guarded by this; only the first failure in a row is logged
     private CompletableFuture<WebSocket> sendChain = CompletableFuture.completedFuture(null); // guarded by this
 
+    private final java.util.Map<Integer, java.util.function.Consumer<JsonObject>> historyCallbacks =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger nextRid = new java.util.concurrent.atomic.AtomicInteger();
+
     private AppLink() {}
+
+    /** Asks the app for this world's past questions; the callback runs on the client thread. */
+    void requestHistory(java.util.function.Consumer<JsonObject> callback) {
+        int rid = nextRid.incrementAndGet();
+        historyCallbacks.put(rid, callback);
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "history_req");
+        o.addProperty("rid", rid);
+        o.addProperty("limit", 50);
+        send(o);
+    }
+
+    /** {"type": type, key: value}. */
+    void sendSimple(String type, String key, String value) {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", type);
+        if (key != null) {
+            o.addProperty(key, value);
+        }
+        send(o);
+    }
+
+    void sendWorld(Minecraft mc) {
+        JsonObject o = WorldKey.json(mc);
+        o.addProperty("type", "world");
+        send(o);
+    }
+
+    void sendPrefs() {
+        JsonObject o = prefs();
+        o.addProperty("type", "prefs");
+        send(o);
+    }
+
+    private static JsonObject prefs() {
+        JsonObject o = new JsonObject();
+        o.addProperty("screenshot", ModDecoderConfig.get(ModDecoderConfig.SEND_SCREENSHOT));
+        o.addProperty("world_state", ModDecoderConfig.get(ModDecoderConfig.SEND_WORLD_STATE));
+        return o;
+    }
 
     synchronized void start() {
         if (started) {
@@ -53,6 +98,10 @@ final class AppLink {
         }
         started = true;
         scheduler.execute(this::tryConnect);
+    }
+
+    String connectedUrl() {
+        return url;
     }
 
     boolean isConnected() {
@@ -98,7 +147,8 @@ final class AppLink {
         }
         URI uri;
         try {
-            uri = URI.create(ModDecoderConfig.appUrl());
+            url = ModDecoderConfig.appUrl();
+            uri = URI.create(url);
         } catch (IllegalArgumentException e) {
             ModDecoder.LOGGER.warn("ModDecoder: bad appUrl in the config: {}", e.getMessage());
             connectFailed();
@@ -137,8 +187,12 @@ final class AppLink {
             sendChain = CompletableFuture.completedFuture(null);
         }
         ModDecoder.LOGGER.info("ModDecoder: connected to the app at {}", ModDecoderConfig.appUrl());
-        send(hello());
-        InventoryWatcher.requestSend();
+        Minecraft.getInstance().execute(() -> {
+            JsonObject h = hello();
+            h.add("world", WorldKey.json(Minecraft.getInstance())); // on the client thread: reads the level
+            send(h);
+            InventoryWatcher.requestSend();
+        });
     }
 
     private void onClosed(WebSocket ws) {
@@ -164,6 +218,7 @@ final class AppLink {
         }
         o.add("mods", mods);
         o.addProperty("recipes", RecipeService.sourceName());
+        o.add("prefs", prefs());
         return o;
     }
 
@@ -181,7 +236,26 @@ final class AppLink {
         }
         final JsonObject req = o;
         switch (str(o, "type")) {
-            case "assist" -> AnswerBox.update(str(o, "state"), str(o, "q"), str(o, "a"));
+            case "assist" -> AnswerBox.update(str(o, "state"), str(o, "q"), str(o, "a"),
+                    o.has("status") ? str(o, "status") : null, o.has("qid") ? str(o, "qid") : null);
+            case "checklist" -> ChecklistPanel.update(o.has("data") && o.get("data").isJsonObject()
+                    ? o.getAsJsonObject("data") : null);
+            case "note" -> Minecraft.getInstance().execute(() -> {
+                if ("add".equals(str(req, "action"))) {
+                    NotesStore.add(str(req, "id"), str(req, "q"), str(req, "text"));
+                } else if ("update".equals(str(req, "action"))) {
+                    NotesStore.update(str(req, "id"), str(req, "text"));
+                } else if ("remove".equals(str(req, "action"))) {
+                    NotesStore.remove(str(req, "id"));
+                }
+            });
+            case "history" -> {
+                java.util.function.Consumer<JsonObject> cb = INSTANCE.historyCallbacks.remove(
+                        req.has("rid") ? req.get("rid").getAsInt() : -1);
+                if (cb != null) {
+                    Minecraft.getInstance().execute(() -> cb.accept(req));
+                }
+            }
             case "state_req" -> onClient(mc -> {
                 JsonObject state = StateSnapshot.build(mc);
                 if (req.has("id")) {
