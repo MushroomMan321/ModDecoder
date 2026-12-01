@@ -33,7 +33,8 @@ Run:  python assist.py           (normal)
 Test options (combine with the normal run):
       --settings <file>   read settings from this file instead of settings.json (never written)
       --work <dir>        logs, screenshots and the checklist go here instead of work/
-      --wav-in <file>     while push-to-talk is held, "hear" this WAV (played in at real time) instead of the mic
+      --wav-in <file>     while push-to-talk is held, "hear" this WAV (played in at real time) instead of the mic;
+                          a,b,c = one file per key press, in turn
       --tts-out <file>    write each spoken answer to this WAV instead of playing it ("{n}" in the name: numbered)
 Settings: settings.json next to this file (made on first run).
 """
@@ -344,6 +345,7 @@ def start_tools(port):
                                         "mc": (MODS.hello or {}).get("mc")})
             if not MODS.connected():
                 return self._json(503, {"error": "no mod connected"})
+            t = time.time()
             if u.path == "/recipes" and q.get("item"):
                 reply = MODS.request({"type": "recipes_req", "item": q["item"]}, 10)
             elif u.path == "/find" and q.get("q"):
@@ -352,6 +354,11 @@ def start_tools(port):
                 reply = MODS.request({"type": "state_req"}, 3)
             else:
                 return self._json(404, {"error": "unknown path"})
+            what = q.get("item") or q.get("q") or ""
+            got = ("no answer" if not reply else reply.get("error") or
+                   f"{len(reply.get('recipes') or reply.get('items') or [])} results"
+                   + (f" from {reply['source']}" if reply.get("source") else ""))
+            log(f"tools: {u.path} {what} -> {got} ({(time.time() - t) * 1000:.0f} ms)")
             return self._json(200, reply) if reply else self._json(504, {"error": "the mod didn't answer"})
 
         def _json(self, code, obj):
@@ -445,7 +452,8 @@ def hotkey_held(combos):
 
 # ---------- screenshot ----------
 
-def _minecraft_rect():
+def _minecraft_window():
+    """The Minecraft window's handle, or None."""
     import win32gui
     found = []
 
@@ -459,7 +467,41 @@ def _minecraft_rect():
     if not found:
         return None
     l, t, r, b = win32gui.GetWindowRect(found[0])
-    return (l, t, r, b) if r - l > 200 and b - t > 200 else None
+    return found[0] if r - l > 200 and b - t > 200 else None
+
+
+def _minecraft_rect():
+    import win32gui
+    h = _minecraft_window()
+    return win32gui.GetWindowRect(h) if h else None
+
+
+def _grab_window(hwnd):
+    """The window's own client area (PrintWindow), even with other windows on top of it: nothing but the game
+    goes to Claude. None if it can't (then the caller falls back to the screen)."""
+    import win32gui
+    import win32ui
+    from PIL import Image
+    l, t, r, b = win32gui.GetClientRect(hwnd)
+    w, h = r - l, b - t
+    if w < 200 or h < 200:
+        return None
+    hdc = win32gui.GetWindowDC(hwnd)
+    mfc = win32ui.CreateDCFromHandle(hdc)
+    mem = mfc.CreateCompatibleDC()
+    bmp = win32ui.CreateBitmap()
+    try:
+        bmp.CreateCompatibleBitmap(mfc, w, h)
+        mem.SelectObject(bmp)
+        if not ctypes.windll.user32.PrintWindow(hwnd, mem.GetSafeHdc(), 3):  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+            return None
+        img = Image.frombuffer("RGB", (w, h), bmp.GetBitmapBits(True), "raw", "BGRX", 0, 1)
+        return None if img.getextrema() == ((0, 0), (0, 0), (0, 0)) else img  # all black: not captured
+    finally:
+        win32gui.DeleteObject(bmp.GetHandle())
+        mem.DeleteDC()
+        mfc.DeleteDC()
+        win32gui.ReleaseDC(hwnd, hdc)
 
 
 try:
@@ -475,28 +517,42 @@ def screenshot():
     import win32api
     import win32gui
     from PIL import ImageGrab
-    desk = ImageGrab.grab(all_screens=True).convert("RGB")
-    vx, vy = win32api.GetSystemMetrics(76), win32api.GetSystemMetrics(77)  # virtual desktop origin
-    rect = _minecraft_rect()
-    if rect:
-        l, t, r, b = rect
-    else:  # another game or no Minecraft window: the monitor the mouse is on
-        mon = win32api.GetMonitorInfo(win32api.MonitorFromPoint(win32gui.GetCursorPos(), 2))["Monitor"]
-        l, t, r, b = mon
-    game = desk.crop((l - vx, t - vy, r - vx, b - vy))
+    hwnd = _minecraft_window()
+    game = None
+    if hwnd:
+        try:
+            game = _grab_window(hwnd)
+        except Exception as e:
+            log("window capture failed, using the screen:", repr(e))
+        if game is not None:
+            l, t = win32gui.ClientToScreen(hwnd, (0, 0))
+            r, b = l + game.width, t + game.height
+    if game is None:
+        desk = ImageGrab.grab(all_screens=True).convert("RGB")
+        vx, vy = win32api.GetSystemMetrics(76), win32api.GetSystemMetrics(77)  # virtual desktop origin
+        if hwnd:
+            l, t, r, b = win32gui.GetWindowRect(hwnd)
+        else:  # another game or no Minecraft window: the monitor the mouse is on
+            mon = win32api.GetMonitorInfo(win32api.MonitorFromPoint(win32gui.GetCursorPos(), 2))["Monitor"]
+            l, t, r, b = mon
+        game = desk.crop((l - vx, t - vy, r - vx, b - vy))
     full = game.copy()
     full.thumbnail((1568, 1568))
     full_path = WORK / "shot.jpg"
     full.save(full_path, quality=85)
 
-    cx, cy = win32gui.GetCursorPos()  # Minecraft keeps the hidden cursor on the crosshair while in world
-    cx, cy = min(max(cx - l, 0), r - l), min(max(cy - t, 0), b - t)
+    st = MODS.fresh_state(3.0) if MODS.connected() else None
+    if st and st.get("in_world") and not st.get("screen"):
+        cx, cy = (r - l) // 2, (b - t) // 2  # the mod says no menu is open: the crosshair is in the middle
+    else:
+        cx, cy = win32gui.GetCursorPos()  # a menu: around the mouse (in world it sits on the crosshair anyway)
+        cx, cy = min(max(cx - l, 0), r - l), min(max(cy - t, 0), b - t)
     w, h = min(CROP_W, r - l), min(CROP_H, b - t)
     x0 = min(max(cx - w // 2, 0), (r - l) - w)
     y0 = min(max(cy - h // 2, 0), (b - t) - h)
     crop_path = WORK / "shot_zoom.jpg"
     game.crop((x0, y0, x0 + w, y0 + h)).save(crop_path, quality=90)
-    return {"images": [full_path, crop_path], "world": None, "minecraft": bool(rect)}
+    return {"images": [full_path, crop_path], "world": None, "minecraft": bool(hwnd)}
 
 
 class WorldLink:
@@ -601,20 +657,25 @@ class WavRecorder:
     """--wav-in: stands in for the mic. From start() it feeds the WAV in at real time (16 kHz mono), so the live
     transcript and the final transcription see exactly what a mic would have heard while the key was held."""
 
-    def __init__(self, path):
+    def __init__(self, paths):
         import numpy as np
         import soundfile as sf
-        data, sr = sf.read(path, dtype="float32", always_2d=True)
-        data = data.mean(axis=1)
-        if sr != 16000:  # linear resample: plenty for speech recognition
-            n = int(len(data) * 16000 / sr)
-            data = np.interp(np.linspace(0, len(data) - 1, n), np.arange(len(data)), data).astype("float32")
-        self.audio = data
+        self.clips, self.next = [], 0
+        for path in paths.split(","):
+            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            data = data.mean(axis=1)
+            if sr != 16000:  # linear resample: plenty for speech recognition
+                n = int(len(data) * 16000 / sr)
+                data = np.interp(np.linspace(0, len(data) - 1, n), np.arange(len(data)), data).astype("float32")
+            self.clips.append(data)
+            log(f"wav-in: {path} ({len(data) / 16000:.2f}s) replaces the mic")
+        self.audio = self.clips[0]
         self.frames = []
         self.done = threading.Event()
-        log(f"wav-in: {path} ({len(data) / 16000:.2f}s) replaces the mic")
 
     def start(self):
+        self.audio = self.clips[self.next % len(self.clips)]  # one clip per key press, in turn
+        self.next += 1
         self.frames = []
         self.done = threading.Event()
         threading.Thread(target=self._feed, args=(self.done, self.frames), daemon=True).start()
@@ -886,6 +947,12 @@ class CliSession:
                         if e.get("type") == "content_block_delta" and d.get("type") == "text_delta":
                             streamed.append(d["text"])
                             on_text(d["text"])
+                    elif ev.get("type") == "assistant":  # a whole message: log the commands Claude runs
+                        for blk in (ev.get("message") or {}).get("content") or []:
+                            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                                inp = blk.get("input") or {}
+                                log(f"{self.name} used {blk.get('name')}:",
+                                    str(inp.get("command") or inp.get("query") or inp)[:200])
                     elif ev.get("type") == "result":
                         if ev.get("is_error"):
                             log(f"{self.name} error:", str(ev.get("result"))[:300])
@@ -1057,12 +1124,22 @@ def checklist_step():
     done = CHECK.update_inventory(counts)
     for text in done:
         log("checklist: inventory ticked", text)
-        if S.get("checklist_speak") and busy.acquire(blocking=False):
+    if done and S.get("checklist_speak"):
+        # said in the background: the next inventory push must not wait for the voice
+        threading.Thread(target=_say_checked, args=(done,), daemon=True).start()
+    return done
+
+
+_say_lock = threading.Lock()
+
+
+def _say_checked(texts):
+    with _say_lock:  # announcements queue behind each other...
+        if busy.acquire(blocking=False):  # ...but never talk over an answer
             try:
-                speak(f"Checked off {text}.")
+                speak(" ".join(f"Checked off {t}." for t in texts))
             finally:
                 busy.release()
-    return done
 
 
 def checklist_poller():
