@@ -1,7 +1,5 @@
 {
-  "hotkeys": [
-    "HOME"
-  ],
+  "hotkeys": [],
   "pack": "",
   "backend": "auto",
   "model": "claude-opus-5-5",
@@ -13,7 +11,7 @@
   "voice": "en-US-EmmaMultilingualNeural",
   "mic": "",
   "speaker": "",
-  "overlay": "http://127.0.0.1:8770/assist",
+  "overlay": "",
   "mod_ws": "127.0.0.1:8771",
   "history": 6,
   "context_files": [

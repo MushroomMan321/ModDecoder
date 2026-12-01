@@ -1,0 +1,69 @@
+# ModDecoder: development notes
+
+These notes cover building, testing and how the mod and the app talk to each other. To install and use
+ModDecoder, see the [README](../README.md).
+
+## Building the mod
+
+- Minecraft 26.1.2, NeoForge 26.1.2.126 or newer, **Java 25** (set `JAVA_HOME` to a JDK 25 before building).
+  Built from the NeoForge MDK (ModDevGradle).
+- `cd mod` then `gradlew build`. The jar is written to `mod/build/libs/moddecoder-<version>.jar`.
+- The JEI plugin lives in its own package (`...moddecoder.jei`) that only JEI loads, so the mod runs the same
+  without JEI. Keep JEI classes out of everything else.
+- Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
+  `mod/run/client` and joins that server directly. Both folders are gitignored.
+
+## Testing without the game or a mic
+
+| Command | What it does |
+|---|---|
+| `python tools/fake_app.py` | Serves `ws://127.0.0.1:8771` and cycles the box through listening, thinking, answer and hide. Use it to test the mod in a dev client. |
+| `python tools/fake_mod.py` | Connects the way the mod does, sends hello and a push-to-talk press, and prints what it receives. |
+| `python assist.py --settings <file> --wav-in <file.wav> --tts-out <file.wav>` | The full app, but the push-to-talk key "hears" the WAV (fed in at real time) instead of the mic, and the spoken answer is written to a file instead of played. `--settings` reads a separate settings file and never writes it. |
+| `python tools/make_wav.py "How do I ...?" q.wav` | Speaks a test question into a WAV with Edge TTS. |
+| `python tools/e2e_drive.py --out ../test-output --size 1280x720` | Against a running dev client and app: focuses the game, holds the real Home key (SendInput), and screenshots the window at idle, Listening, Thinking, answer and after the box hides. Timings go to `e2e-events.json`. |
+| `python tools/test_step3.py` | Offline checks for cancelling, progress, the time limit (a slow fake backend), pin and dismiss, history, ratings and typed questions. It runs the real `assist.py` with WAV input and a fake mod. |
+| `python tools/test_step2.py` | Runs the offline checks of the mod link (state, inventory pushes, tag counts, recipes through `recipes.py`, fallbacks) against a fake mod on spare ports. |
+| `python tools/rcon.py --password-file <server.properties> "give Dev minecraft:cobblestone 3"` | Sends server commands to a dev server that has RCON on 127.0.0.1, for setting up test worlds. The password is read from the file, never passed on the command line. |
+| `python tools/idle.py --min 600` | Checks that nobody has used the PC for 10 minutes. `e2e_drive.py --idle-guard 600` checks this before every key it sends, and `--post-keys --printwindow` drive a game window that can't be brought to the front. |
+| `python assist.py --ws-test` | Starts only the app's real WebSocket server, with no mic, Claude or overlay POST. A push-to-talk press from the mod (or `fake_mod.py`) shows listening, thinking and a canned answer. |
+
+
+## What the mod reads (client side only)
+
+- **State** (`state`): the block you're looking at (id, mod, name, block state, position, custom name, and its
+  items if the server synced them to your client), or the entity (type, name, health); both hands; dimension,
+  biome, position, facing; game mode; the open screen (title, class, the container's own slots, furnace progress).
+  It is sent just before every push-to-talk press and on request. The app gives it to Claude in place of the
+  server-side `/mdlook`.
+- **Inventory** (`inv`): `{id: count}` for every slot. It is pushed 250 ms after the inventory changes and once on
+  connect; there is no timer. Tag counts (`#c:ingots/steel`) are answered on request (`tag_count`). After that,
+  each tag is counted in every push, so checklist steps that need a tag tick off as soon as you pick the items up.
+- **Recipes** (optional, needs JEI): what JEI shows for an item. That covers every category with the item as an
+  output (any mod's machines), inputs with counts (a tag when JEI knows the slot's tag, else the alternatives),
+  output count and crafting stations. Find-by-name works without JEI. The JEI plugin is in its own package that
+  only JEI loads, so the mod works the same without JEI.
+
+`recipes.py` asks the game through the app's local endpoint (`http://127.0.0.1:8772`, `"tools_port"`) when a mod
+with JEI is connected, so Claude's allowed command stays `python ../recipes.py ...`. Without a mod, or with
+`--local`, it reads the recipe export as before. Run `python tools/test_step2.py` to test all of this offline
+against a fake mod.
+
+## Protocol (WebSocket, JSON text frames)
+
+| Direction | Message |
+|---|---|
+| mod → app | `{"type":"hello","mc":"26.1.2","mods":[...],"recipes":"JEI"\|null}` on connect; `{"type":"caps","recipes":...}` when that changes |
+| mod → app | `{"type":"ptt","down":true\|false}`, with a `{"type":"state","reason":"ptt",...}` sent just before each press |
+| mod → app | `{"type":"inv","items":{"minecraft:cobblestone":3},"tags":{"#c:ingots/iron":1}}` on change |
+| app → mod | `{"type":"assist","state":"listening"\|"thinking"\|"answer"\|"hide","q":"...","a":"..."}` |
+| app → mod | `{"type":"checklist","data":{...}}` (changes only, plus the current one on connect; drawn as the checklist panel) |
+| app → mod → app | `{"type":"state_req","id":n}` → `{"type":"state","id":n,...}` |
+| app → mod → app | `{"type":"recipes_req","id":n,"item":"minecraft:piston"}` → `{"type":"recipes","id":n,"recipes":[{"type","category","machines","inputs":[{"ref","count"}],"makes","also"}]}` |
+| app → mod → app | `{"type":"recipes_req","id":n,"find":"piston"}` → `{"type":"recipes","id":n,"items":[{"id","name"}]}` |
+| app → mod → app | `{"type":"tag_count","id":n,"tag":"#c:ingots/iron"}` → `{"type":"tag_count","id":n,"count":k}` |
+
+When a mod connects, the app sends it the latest `assist` state if that state is still current (not a hidden
+box or an old answer), along with the latest checklist. If a mod disconnects while the key is held, the app
+counts that as letting go.
+
