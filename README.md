@@ -203,6 +203,27 @@ Ollama sets the model's context length itself. Its OpenAI API can't change it (s
 
 With 16 GB, an RX 9070 XT fits the 12-16 GB row above.
 
+**A model on another computer.** The model doesn't have to run on the gaming PC. Any machine on your network
+that serves an OpenAI-compatible API works, for example a home server or a DGX Spark running vLLM or llama.cpp.
+Point `local_url` at it and set `local_api_key` if the server asks for one:
+
+```json
+"backend": "local",
+"local_url": "http://my-server:8000/v1",
+"local_model": "the model name the server lists at /v1/models",
+"local_api_key": "",
+"local_vision": false,
+"local_max_tokens": 4000
+```
+
+- Set `"local_vision": false` for text-only models. The game data from the mod still goes with every question.
+- Models that "think" before answering (Qwen and similar) spend part of `local_max_tokens` on that. If answers
+  get cut off, raise it. The app logs "hit local_max_tokens" when that happens.
+- Keep the server private (your home network or a VPN like Tailscale). Don't open it to the internet.
+
+Tested this way with a text-only Qwen model on a DGX Spark over Tailscale: recipe lookups through the tools
+worked, and a recipe answer took about 15 s.
+
 ## Using it
 
 ### Keys
@@ -306,7 +327,7 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
 - [x] Step 3: cancel and time limit, progress in the box, pinned notes, history, checklist panel, settings
       screen, typed questions, ratings.
 - [x] Local models (Ollama, LM Studio, llama.cpp, vLLM): streamed answers, screenshot, recipe lookups through
-      JEI. Tested only with a stand-in server so far, not yet with a real model.
+      JEI. Tested with a real text-only model (Qwen on a DGX Spark); screenshots with a vision model not yet.
 
 **Next**
 - [ ] Test with a real microphone in a full modpack (FTB Evolution 2), and fix what it finds.

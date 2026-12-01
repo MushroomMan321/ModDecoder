@@ -1395,7 +1395,11 @@ def ask_local(question, shot, on_text):
         if use_tools:
             LOCAL["tools"] = LOCAL["tools"] if LOCAL["tools"] is not None else True
         calls = [c for c in r["tool_calls"] if c.get("name")]
+        if r.get("finish") == "length":
+            log(f"local model hit local_max_tokens ({S.get('local_max_tokens')}); the answer may be cut off")
         if not calls:
+            if os.environ.get("MODDECODER_DEBUG_LOCAL"):
+                log("local raw answer:", "".join(raw)[-1500:])
             break
         msgs.append({"role": "assistant", "content": r["text"] or None, "tool_calls": [
             {"id": c["id"] or f"call_{rnd}_{i}", "type": "function",
@@ -1862,7 +1866,7 @@ def _handle(job, audio_or_text, shot, partial):
             log("checklist ops failed:", repr(e), ops)
     t2 = time.time()
     job.timings["claude"] = round(t2 - t1, 2)
-    log(f"A ({t1 - t0:.1f}s whisper, {t2 - t1:.1f}s claude):", a)
+    log(f"A ({t1 - t0:.1f}s whisper, {t2 - t1:.1f}s {'local model' if S['backend'] == 'local' else 'claude'}):", a)
     history.append((q, a))
     job.show("answer", q, a)
     job.phase = "speaking"
