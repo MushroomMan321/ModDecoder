@@ -14,6 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.SharedConstants;
+import net.minecraft.client.Minecraft;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforgespi.language.IModInfo;
 
@@ -21,8 +22,12 @@ import net.neoforged.neoforgespi.language.IModInfo;
  * WebSocket client to the ModDecoder app (java.net.http, nothing shaded). Connects in the background, retries
  * quietly every few seconds while the app isn't running, and never blocks the game thread.
  *
- * <p>Out: {"type":"hello","mc":...,"mods":[...]} on connect, {"type":"ptt","down":true|false}.
- * In: {"type":"assist","state":"listening"|"thinking"|"answer"|"hide","q":...,"a":...}; other types are ignored.
+ * <p>Out: {"type":"hello","mc":...,"mods":[...]} on connect, {"type":"ptt","down":true|false} (a "state" snapshot is
+ * sent just before every press), {"type":"inv",...} when the inventory changes.
+ * In: {"type":"assist","state":"listening"|"thinking"|"answer"|"hide","q":...,"a":...};
+ * requests answered on the client thread with the same "id": {"type":"state_req"} -> "state",
+ * {"type":"recipes_req","item"|"find":...} -> "recipes", {"type":"tag_count","tag":...} -> "tag_count".
+ * Other types are ignored.
  */
 final class AppLink {
     static final AppLink INSTANCE = new AppLink();
@@ -71,7 +76,7 @@ final class AppLink {
         send(o);
     }
 
-    private synchronized void send(JsonObject message) {
+    synchronized void send(JsonObject message) {
         WebSocket ws = socket;
         if (ws == null) {
             return;
@@ -133,6 +138,7 @@ final class AppLink {
         }
         ModDecoder.LOGGER.info("ModDecoder: connected to the app at {}", ModDecoderConfig.appUrl());
         send(hello());
+        InventoryWatcher.requestSend();
     }
 
     private void onClosed(WebSocket ws) {
@@ -157,6 +163,7 @@ final class AppLink {
             mods.add(info.getDisplayName());
         }
         o.add("mods", mods);
+        o.addProperty("recipes", RecipeService.sourceName());
         return o;
     }
 
@@ -172,9 +179,32 @@ final class AppLink {
             ModDecoder.LOGGER.debug("ModDecoder: ignoring a message that isn't JSON", e);
             return;
         }
-        if ("assist".equals(str(o, "type"))) {
-            AnswerBox.update(str(o, "state"), str(o, "q"), str(o, "a"));
+        final JsonObject req = o;
+        switch (str(o, "type")) {
+            case "assist" -> AnswerBox.update(str(o, "state"), str(o, "q"), str(o, "a"));
+            case "state_req" -> onClient(mc -> {
+                JsonObject state = StateSnapshot.build(mc);
+                if (req.has("id")) {
+                    state.add("id", req.get("id"));
+                }
+                return state;
+            });
+            case "recipes_req" -> onClient(mc -> RecipeService.answer(req));
+            case "tag_count" -> onClient(mc -> InventoryWatcher.answerTagCount(mc, req));
+            default -> { } // newer app: ignore what we don't know
         }
+    }
+
+    /** Builds a reply on the client thread (game state is only safe to read there) and sends it. */
+    private static void onClient(java.util.function.Function<Minecraft, JsonObject> reply) {
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> {
+            try {
+                INSTANCE.send(reply.apply(mc));
+            } catch (RuntimeException e) {
+                ModDecoder.LOGGER.warn("ModDecoder: answering the app failed", e);
+            }
+        });
     }
 
     private static String str(JsonObject o, String key) {

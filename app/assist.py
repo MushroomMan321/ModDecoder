@@ -5,9 +5,10 @@ polled here ("hotkeys" in settings.json) or the ModDecoder mod's own keybind (Co
 sends over its WebSocket connection (ws://127.0.0.1:8771, "mod_ws" in settings.json). Both take the same path.
 It then:
   1. grabs a screenshot of the Minecraft window (never takes focus, reads the screen only) plus a sharp
-     close-up around the mouse / crosshair, and asks the server what you're looking at (/mdlook from
-     kubejs/md_look.js: the block, its data, and the AE2 network's controller, power, channels, CPUs and
-     offline devices). The lookup is skipped when you're not on that server.
+     close-up around the mouse / crosshair, and gets what you're looking at: from the ModDecoder mod when it is
+     connected (block, block state, held items, open screen, inventory: what the client knows), otherwise from
+     the server (/mdlook from kubejs/md_look.js over RCON: the block, its data, and the AE2 network's controller,
+     power, channels, CPUs and offline devices; skipped when you're not on that server).
   2. turns your question into text on this PC (faster-whisper, CPU)
   3. asks Claude with the screenshot, the pack name, the notes in context/*.md and the last few questions
   4. reads the answer in your headset (Edge voice) and shows it in the answer box: drawn in game by the ModDecoder
@@ -31,8 +32,9 @@ Run:  python assist.py           (normal)
                                        mod's push-to-talk key shows listening -> thinking -> a canned answer)
 Test options (combine with the normal run):
       --settings <file>   read settings from this file instead of settings.json (never written)
+      --work <dir>        logs, screenshots and the checklist go here instead of work/
       --wav-in <file>     while push-to-talk is held, "hear" this WAV (played in at real time) instead of the mic
-      --tts-out <file>    write each spoken answer to this WAV instead of playing it
+      --tts-out <file>    write each spoken answer to this WAV instead of playing it ("{n}" in the name: numbered)
 Settings: settings.json next to this file (made on first run).
 """
 
@@ -52,14 +54,15 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-WORK = HERE / "work"  # screenshots + logs (gitignored with the rest of scripts/stream)
-WORK.mkdir(exist_ok=True)
 
 
 def _arg(name):
     """Value after a --flag on the command line, or None."""
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv[:-1] else None
 
+
+WORK = Path(_arg("--work")).resolve() if _arg("--work") else HERE / "work"  # screenshots, logs, checklist
+WORK.mkdir(parents=True, exist_ok=True)
 
 SETTINGS = Path(_arg("--settings")) if _arg("--settings") else HERE / "settings.json"
 WAV_IN = _arg("--wav-in")
@@ -80,6 +83,7 @@ DEFAULTS = {
     "speaker": "",   # part of the output device name; "" = Windows default output (your headset)
     "overlay": "http://127.0.0.1:8770/assist",  # optional external answer box (POST); "" = off
     "mod_ws": "127.0.0.1:8771",  # WebSocket server the ModDecoder mod connects to; "" = off
+    "tools_port": 8772,          # local HTTP endpoint recipes.py uses to ask the mod (JEI recipes); 0 = off
     "history": 6,    # earlier questions + answers it remembers
     "context_files": ["context/*.md"],
     # World data from the server you're playing on: /mdlook (kubejs/md_look.js, installed on that server) over one
@@ -165,21 +169,35 @@ WS_TEST = "--ws-test" in sys.argv
 
 
 class ModLink:
-    """WebSocket server the in-game mod connects to. Sends it the answer box state; takes its push-to-talk key
-    ({"type": "ptt", "down": true/false}) and its hello ({"type": "hello", "mc": ..., "mods": [...]}).
-    Runs its own asyncio loop in a daemon thread; send() is safe from any thread and never blocks."""
+    """WebSocket server the in-game mod connects to.
+
+    To the mod: the answer box state ({"type": "assist", ...}) and checklist changes; requests with an "id" that the
+    mod answers with the same id: {"type": "state_req"}, {"type": "recipes_req", "item"|"find": ...},
+    {"type": "tag_count", "tag": "#..."}.
+    From the mod: hello (Minecraft version, mod names, recipe source), its push-to-talk key ({"type": "ptt"}), a
+    "state" snapshot just before every key press, and "inv" pushes ({"items": {id: n}, "tags": {"#tag": n}}) when
+    the inventory changes.
+    Runs its own asyncio loop in a daemon thread; send() and request() are safe from any thread.
+    """
 
     def __init__(self):
         self.loop = None
         self.clients = set()
         self.ptt = {}           # connection -> key held
         self.hello = None       # the last hello a mod sent (Minecraft version, mod names: later, speech hints)
+        self.primary = None     # the connection that sent the last hello: requests go there
+        self.recipes = None     # the mod's recipe source ("JEI") or None
         self.last = None        # last assist state, sent to a mod when it connects (if still current)
         self.last_at = 0.0
         self.checklist = None   # last checklist sent: the poller pushes it every few seconds, mods get changes only
+        self.state, self.state_at = None, 0.0      # last "state" snapshot from the mod
+        self.inv, self.inv_tags, self.inv_at = None, {}, 0.0  # last inventory push
+        self.inv_event = threading.Event()         # set on every inventory push (the checklist wakes up)
+        self.pending = {}       # request id -> [Event, reply]
+        self.next_id = 0
         self.lock = threading.Lock()
 
-    def start(self, addr):
+    def start(self, addr, tools_port=None):
         if not addr:
             return
         host, _, port = addr.rpartition(":")
@@ -187,12 +205,14 @@ class ModLink:
         threading.Thread(target=lambda: asyncio.run(self._serve(host or "127.0.0.1", int(port), ready)),
                          daemon=True).start()
         ready.wait(5)
+        if tools_port:
+            start_tools(int(tools_port))
 
     async def _serve(self, host, port, ready):
         from websockets.asyncio.server import serve
         self.loop = asyncio.get_running_loop()
         try:
-            async with serve(self._client, host, port, max_size=1 << 20) as server:
+            async with serve(self._client, host, port, max_size=1 << 22) as server:
                 log(f"mod link: listening on ws://{host}:{port}")
                 ready.set()
                 await server.serve_forever()
@@ -202,7 +222,7 @@ class ModLink:
 
     async def _client(self, ws):
         self.clients.add(ws)
-        log("mod link: mod connected")
+        log("mod link: client connected")
         try:
             last, age = self.last, time.time() - self.last_at
             # a box in progress, or an answer the mod would still be showing (it hides answers after ~30 s)
@@ -215,25 +235,79 @@ class ModLink:
                     msg = json.loads(raw)
                 except ValueError:
                     continue
-                kind = msg.get("type")
-                if kind == "ptt":
-                    with self.lock:
-                        self.ptt[ws] = bool(msg.get("down"))
-                    log("mod link: key", "down" if msg.get("down") else "up")
-                elif kind == "hello":
-                    self.hello = msg
-                    log(f"mod link: hello from Minecraft {msg.get('mc')} with {len(msg.get('mods') or [])} mods")
+                self._on_message(ws, msg)
         except Exception as e:
             log("mod link: connection error:", repr(e))
         finally:
             self.clients.discard(ws)
             with self.lock:
                 self.ptt.pop(ws, None)  # a mod that goes away mid-press lets go of the key
-            log("mod link: mod disconnected")
+                if self.primary is ws:
+                    self.primary = None
+                    self.inv, self.inv_tags, self.state, self.recipes = None, {}, None, None
+            log("mod link: client disconnected")
+
+    def _on_message(self, ws, msg):
+        kind = msg.get("type")
+        if kind == "ptt":
+            with self.lock:
+                self.ptt[ws] = bool(msg.get("down"))
+            log("mod link: key", "down" if msg.get("down") else "up")
+        elif kind == "hello":
+            with self.lock:
+                self.hello, self.primary = msg, ws
+                self.recipes = msg.get("recipes")
+            log(f"mod link: hello from Minecraft {msg.get('mc')} with {len(msg.get('mods') or [])} mods"
+                f" (recipes: {self.recipes or 'none'})")
+        elif kind == "caps":
+            self.recipes = msg.get("recipes")
+            log(f"mod link: recipe source {self.recipes or 'none'}")
+        elif kind == "state":
+            self.state, self.state_at = msg, time.time()
+        elif kind == "inv":
+            self.inv, self.inv_at = msg.get("items") or {}, time.time()
+            self.inv_tags.update(msg.get("tags") or {})
+            self.inv_event.set()
+        if "id" in msg and kind in ("state", "recipes", "tag_count"):
+            with self.lock:
+                p = self.pending.get(msg["id"])
+            if p:
+                p[1] = msg
+                p[0].set()
+
+    def connected(self):
+        with self.lock:
+            return self.primary is not None and self.primary in self.clients
 
     def held(self):
         with self.lock:
             return any(self.ptt.values())
+
+    def request(self, msg, timeout=5.0):
+        """Sends msg (with a new "id") to the mod and waits for its reply; None if no mod or no answer in time."""
+        with self.lock:
+            ws = self.primary
+            if ws is None or self.loop is None:
+                return None
+            self.next_id += 1
+            rid = self.next_id
+            entry = [threading.Event(), None]
+            self.pending[rid] = entry
+        data = json.dumps({**msg, "id": rid})
+
+        async def go():
+            try:
+                await ws.send(data)
+            except Exception:
+                entry[0].set()
+        asyncio.run_coroutine_threadsafe(go(), self.loop)
+        entry[0].wait(timeout)
+        with self.lock:
+            self.pending.pop(rid, None)
+        return entry[1]
+
+    def fresh_state(self, max_age):
+        return self.state if self.state and time.time() - self.state_at <= max_age else None
 
     def send(self, msg):
         if msg.get("type") == "assist":
@@ -253,6 +327,99 @@ class ModLink:
 
 
 MODS = ModLink()
+
+
+def start_tools(port):
+    """Local HTTP endpoint for tools run by Claude (recipes.py): GET /status, /recipes?item=<id>, /find?q=<words>,
+    /state. Answers come from the connected mod; 503 when there is none. Only on 127.0.0.1."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if u.path == "/status":
+                return self._json(200, {"mod": MODS.connected(), "recipes": MODS.recipes,
+                                        "mc": (MODS.hello or {}).get("mc")})
+            if not MODS.connected():
+                return self._json(503, {"error": "no mod connected"})
+            if u.path == "/recipes" and q.get("item"):
+                reply = MODS.request({"type": "recipes_req", "item": q["item"]}, 10)
+            elif u.path == "/find" and q.get("q"):
+                reply = MODS.request({"type": "recipes_req", "find": q["q"]}, 10)
+            elif u.path == "/state":
+                reply = MODS.request({"type": "state_req"}, 3)
+            else:
+                return self._json(404, {"error": "unknown path"})
+            return self._json(200, reply) if reply else self._json(504, {"error": "the mod didn't answer"})
+
+        def _json(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        log(f"tools endpoint: can't listen on 127.0.0.1:{port} ({e}); recipes.py uses the local export")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    os.environ["MODDECODER_TOOLS"] = f"http://127.0.0.1:{port}"  # for recipes.py, run by the Claude session
+    log(f"tools endpoint: http://127.0.0.1:{port} (recipes.py asks the mod through it)")
+
+
+def format_state(st, inv=None):
+    """The mod's state snapshot as short lines for Claude's message."""
+    if not st or not st.get("in_world"):
+        return None
+
+    def item(x):
+        if not x or x.get("id") in (None, "minecraft:air"):
+            return "nothing"
+        return f"{x.get('count', 1)} {x.get('name')} ({x.get('id')})"
+
+    p = st.get("pos") or ["?", "?", "?"]
+    lines = [f"player: at {p[0]} {p[1]} {p[2]} in {st.get('dimension')} (biome {st.get('biome')}), "
+             f"{st.get('game_mode', '?')} mode, facing {st.get('facing')} (pitch {st.get('pitch')})",
+             f"holding: main hand {item(st.get('main_hand'))}; off hand {item(st.get('off_hand'))}"]
+    b = st.get("block")
+    if b:
+        bp = b.get("pos") or ["?", "?", "?"]
+        props = ", ".join(f"{k}={v}" for k, v in (b.get("state") or {}).items())
+        line = (f"looking at block: {b.get('name')} ({b.get('id')}, from {b.get('mod')}) at {bp[0]} {bp[1]} {bp[2]}"
+                + (f"; {props}" if props else ""))
+        if b.get("custom_name"):
+            line += f"; named \"{b['custom_name']}\""
+        if b.get("contents"):
+            line += "; contents: " + ", ".join(f"{n} {k}" for k, n in b["contents"].items())
+        lines.append(line)
+    e = st.get("entity")
+    if e:
+        hp = f", health {e['health']}/{e.get('max_health')}" if "health" in e else ""
+        lines.append(f"looking at entity: {e.get('name')} ({e.get('type')}{hp})")
+    if not b and not e:
+        lines.append("looking at: nothing in reach")
+    s = st.get("screen")
+    if s:
+        line = f"open screen: \"{s.get('title')}\" ({s.get('class', '').rsplit('.', 1)[-1]})"
+        if s.get("slots"):
+            line += "; its slots: " + ", ".join(f"{n} {k}" for k, n in s["slots"].items())
+        if "lit" in s:
+            line += f"; lit={s['lit']}, cook progress {s.get('cook_progress')}, fuel left {s.get('fuel_left')}"
+        lines.append(line)
+    else:
+        lines.append("open screen: none")
+    if inv:
+        top = sorted(inv.items(), key=lambda kv: -kv[1])[:40]
+        lines.append("inventory: " + " ".join(f"{k}={n}" for k, n in top))
+    return "\n".join(lines)
 
 
 # ---------- hotkey (polling, no hook: nothing is swallowed and focus never changes) ----------
@@ -371,8 +538,19 @@ WORLD = WorldLink()
 
 
 def add_world(shot):
-    """Starts the world lookup next to the recording; handle() waits for it (at most 2 s)."""
+    """Starts the world lookup next to the recording; handle() waits for it (at most 2 s).
+    With the mod connected: its state snapshot (sent with the key press) and inventory. Otherwise /mdlook."""
     shot["world_done"] = threading.Event()
+    if MODS.connected():
+        def from_mod():
+            t = time.time()
+            st = MODS.fresh_state(3.0) or MODS.request({"type": "state_req"}, 1.5)
+            shot["world"] = format_state(st, MODS.inv)
+            shot["world_source"] = "mod"
+            log(f"world data from the mod {'yes' if shot['world'] else 'none'} ({time.time() - t:.2f}s)")
+            shot["world_done"].set()
+        threading.Thread(target=from_mod, daemon=True).start()
+        return
     if not S.get("world_ssh") or not shot.get("minecraft"):
         shot["world_done"].set()
         return
@@ -397,7 +575,9 @@ def message_content(question, shot):
     text = ("Image 1: their whole game screen (shrunk). Image 2: a full-resolution close-up around their mouse "
             "cursor, or the crosshair when no menu is open; read small text and item names there.\n")
     if shot.get("world"):
-        text += ("World data from the server at the moment they asked (exact, trust it over the picture):\n"
+        src = ("the game (the ModDecoder mod: what their client knows)" if shot.get("world_source") == "mod"
+               else "the server")
+        text += (f"World data from {src} at the moment they asked (exact, trust it over the picture):\n"
                  + shot["world"] + "\n")
     text += CHECK.prompt_text()
     blocks.append({"type": "text", "text": text + "Question: " + question})
@@ -820,41 +1000,79 @@ from ae2count import count_drives  # noqa: E402
 _ae2 = {"at": 0.0, "items": None, "warned": False}
 
 
+def _ae2_counts(counts):
+    """Adds what's in the AE2 drives (ae2count.py, over RCON), read every ae2_poll seconds."""
+    if not (S.get("world_ssh") and S.get("ae2_drives")):
+        return
+    if time.time() - _ae2["at"] >= S.get("ae2_poll", 15):
+        _ae2["at"] = time.time()
+        got = count_drives(WORLD.run, S["ae2_drives"], S.get("ae2_dim", "minecraft:overworld"))
+        if got is None:
+            if _ae2["items"] is not None or not _ae2["warned"]:
+                log("checklist: no AE2 drive answered at", S["ae2_drives"])
+            _ae2["warned"] = True
+        _ae2["items"] = got
+    for k, v in (_ae2["items"] or {}).items():
+        if not k.startswith("#"):
+            counts[k] = counts.get(k, 0) + v
+
+
+def inventory_counts():
+    """{id or #tag: n} for the checklist, or None. The mod's inventory pushes when it's connected (tags it doesn't
+    count yet are asked once, then come with every push); else /mdinv and `execute if items` over RCON."""
+    if MODS.connected() and MODS.inv is not None:
+        counts = dict(MODS.inv)
+        for tag in CHECK.needed_tags():
+            if tag not in MODS.inv_tags:
+                r = MODS.request({"type": "tag_count", "tag": tag}, 2)
+                if r and r.get("count") is not None:
+                    MODS.inv_tags[tag] = r["count"]
+                elif r:
+                    log(f"checklist: the mod can't count {tag}")
+            if tag in MODS.inv_tags:
+                counts[tag] = MODS.inv_tags[tag]
+        _ae2_counts(counts)
+        return counts
+    if not (S.get("world_ssh") and _minecraft_rect()):
+        return None
+    counts = parse_inv(WORLD.run(f"mdinv {S['player']}"))
+    if counts is None:
+        return None  # not on that server
+    for tag in CHECK.needed_tags():
+        n = count_tag(tag)
+        if n is not None:
+            counts[tag] = n
+    _ae2_counts(counts)
+    return counts
+
+
+def checklist_step():
+    """One pass: redraw the checklist and tick off "need" steps the inventory now covers."""
+    CHECK.push()  # also redraws it after the overlay restarts
+    if not CHECK.wants_inventory():
+        return []
+    counts = inventory_counts()
+    if counts is None:
+        return []
+    done = CHECK.update_inventory(counts)
+    for text in done:
+        log("checklist: inventory ticked", text)
+        if S.get("checklist_speak") and busy.acquire(blocking=False):
+            try:
+                speak(f"Checked off {text}.")
+            finally:
+                busy.release()
+    return done
+
+
 def checklist_poller():
-    """Keeps the overlay in sync and ticks off "need" steps from the inventory on the server."""
+    """Keeps the overlay in sync and ticks off "need" steps: at once on each inventory push from the mod, else
+    every checklist_poll seconds."""
     while True:
-        time.sleep(S["checklist_poll"])
+        MODS.inv_event.wait(S["checklist_poll"])
+        MODS.inv_event.clear()
         try:
-            CHECK.push()  # also redraws it after the overlay restarts
-            if not (S.get("world_ssh") and CHECK.wants_inventory() and _minecraft_rect()):
-                continue
-            counts = parse_inv(WORLD.run(f"mdinv {S['player']}"))
-            if counts is None:
-                continue  # not on that server
-            for tag in CHECK.needed_tags():
-                n = count_tag(tag)
-                if n is not None:
-                    counts[tag] = n
-            # plus what's in the AE2 drives (ae2count.py), read every ae2_poll seconds: a drive is ~100 KB of data
-            if S.get("ae2_drives"):
-                if time.time() - _ae2["at"] >= S.get("ae2_poll", 15):
-                    _ae2["at"] = time.time()
-                    got = count_drives(WORLD.run, S["ae2_drives"], S.get("ae2_dim", "minecraft:overworld"))
-                    if got is None:
-                        if _ae2["items"] is not None or not _ae2["warned"]:
-                            log("checklist: no AE2 drive answered at", S["ae2_drives"])
-                        _ae2["warned"] = True
-                    _ae2["items"] = got
-                for k, v in (_ae2["items"] or {}).items():
-                    if not k.startswith("#"):
-                        counts[k] = counts.get(k, 0) + v
-            for text in CHECK.update_inventory(counts):
-                log("checklist: inventory ticked", text)
-                if S.get("checklist_speak") and busy.acquire(blocking=False):
-                    try:
-                        speak(f"Checked off {text}.")
-                    finally:
-                        busy.release()
+            checklist_step()
         except Exception as e:
             log("checklist poll failed:", repr(e))
 
@@ -967,8 +1185,14 @@ class Voice:
             import soundfile as sf
             sr = saved[0][1]
             audio = np.concatenate([d for d, r in saved if r == sr])
-            sf.write(TTS_OUT, audio, sr)
-            log(f"tts-out: {len(audio) / sr:.1f}s of speech written to {TTS_OUT}")
+            global _tts_n
+            _tts_n += 1
+            out = TTS_OUT.replace("{n}", str(_tts_n))
+            sf.write(out, audio, sr)
+            log(f"tts-out: {len(audio) / sr:.1f}s of speech written to {out}")
+
+
+_tts_n = 0
 
 
 def speak(text):
@@ -1049,7 +1273,7 @@ def handle(audio_or_text, shot, partial=""):
 def ws_test():
     """--ws-test: only the mod link. No mic, Claude, voice, screenshot or overlay POST. Holding the mod's
     push-to-talk key runs the same hold/let-go check as main() (hotkey_held) and shows a canned answer."""
-    MODS.start(S["mod_ws"] or "127.0.0.1:8771")
+    MODS.start(S["mod_ws"] or "127.0.0.1:8771", S.get("tools_port"))
     combos = []  # the mod's key only, so a key press on this PC can't interfere with the test
     log("ws-test: waiting for the mod's push-to-talk key (Ctrl+C to stop)")
     while True:
@@ -1076,7 +1300,7 @@ def main():
         except KeyboardInterrupt:
             pass
         return
-    MODS.start(S["mod_ws"])
+    MODS.start(S["mod_ws"], S.get("tools_port"))
     if "--test" in sys.argv:
         q = sys.argv[sys.argv.index("--test") + 1]
         shot = screenshot()

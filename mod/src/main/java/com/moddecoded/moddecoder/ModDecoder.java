@@ -1,5 +1,6 @@
 package com.moddecoded.moddecoder;
 
+import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.KeyMapping;
@@ -76,12 +77,18 @@ public final class ModDecoder {
 
     private static void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+        InventoryWatcher.tick(mc);
         boolean down = pushToTalk != null && mc.screen == null && pushToTalk.isDown();
         if (down == pttDown) {
             return;
         }
         pttDown = down;
         if (AppLink.INSTANCE.isConnected()) {
+            if (down) {
+                JsonObject state = StateSnapshot.build(mc); // what they're looking at, at the moment they ask
+                state.addProperty("reason", "ptt");
+                AppLink.INSTANCE.send(state);
+            }
             AppLink.INSTANCE.sendPtt(down);
         } else if (down) {
             AnswerBox.showNotConnectedHint();

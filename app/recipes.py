@@ -1,5 +1,8 @@
 """Recipe lookup for the co-pilot: what makes an item in this pack, and what a build needs in total.
 
+With the app running and the ModDecoder mod connected with JEI, every lookup asks the game (JEI's recipes, exactly
+what the recipe screen shows, any mod's machines) through the app's local endpoint (MODDECODER_TOOLS, default
+http://127.0.0.1:8772). Otherwise, or with --local, it reads an export:
 The recipes are the server's own (post-KubeJS: what JEI shows), exported with `/kubejs export debug`
 and copied to work/pack/recipes/ (see `update` below). Run from anywhere:
 
@@ -26,13 +29,17 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PACK = HERE / "work" / "pack"
 INDEX = PACK / "index.json"
-CRAFTING = {"minecraft:crafting_shaped", "minecraft:crafting_shapeless", "crafting_shaped", "crafting_shapeless"}
+CRAFTING = {"minecraft:crafting_shaped", "minecraft:crafting_shapeless", "crafting_shaped", "crafting_shapeless",
+            "minecraft:crafting"}  # the last: JEI's crafting category, when the mod answers
+TOOLS = os.environ.get("MODDECODER_TOOLS", "http://127.0.0.1:8772")
 OUT_KEYS = re.compile(r"^(result|results|output|outputs|itemresults|itemoutputs|item_output|result_item|"
                       r"outputitem|outputitems|products|product)$", re.I)
 SKIP_KEYS = {"neoforge:conditions", "conditions", "type", "category", "group", "pattern", "show_notification",
@@ -146,7 +153,58 @@ def build_index():
     return by_out
 
 
+# ---------- the running game, through the app and the mod (JEI) ----------
+
+def _tools(path, **params):
+    """GET from the app's tools endpoint; the JSON reply, or None when the app or the mod isn't there."""
+    url = f"{TOOLS}{path}" + (("?" + urllib.parse.urlencode(params)) if params else "")
+    try:
+        with urllib.request.urlopen(url, timeout=12) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+class ModIndex(dict):
+    """by_out, filled on demand from the mod: item id -> [recipe in the same shape as the export's]."""
+    source = "the game (JEI, through the ModDecoder mod)"
+
+    def _load(self, item):
+        if not dict.__contains__(self, item):
+            recipes = []
+            if not item.startswith(("#", "fluid ")) and " | " not in item:
+                reply = _tools("/recipes", item=item) or {}
+                for r in reply.get("recipes") or []:
+                    machines = ", ".join(r.get("machines") or [])
+                    recipes.append({
+                        "id": r.get("type", "?"), "type": r.get("type", "?"),
+                        "label": r.get("category", r.get("type", "?")) + (f" in {machines}" if machines else ""),
+                        "makes": int(r.get("makes") or 1),
+                        "in": [(i["ref"], int(i.get("count") or 1)) for i in r.get("inputs") or []],
+                        "also": [(a["ref"], int(a.get("count") or 1)) for a in r.get("also") or []]})
+            dict.__setitem__(self, item, recipes)
+        return dict.__getitem__(self, item)
+
+    def get(self, item, default=None):
+        return self._load(item) or default
+
+    def __getitem__(self, item):
+        return self._load(item)
+
+    def __contains__(self, item):
+        return bool(self._load(item))
+
+
+def _use_mod():
+    if "--local" in sys.argv:
+        return False
+    st = _tools("/status")
+    return bool(st and st.get("mod") and st.get("recipes"))
+
+
 def index():
+    if _use_mod():
+        return ModIndex()
     if not (PACK / "recipes").exists():
         sys.exit("No recipe export on this PC yet: run `python recipes.py update`.")
     if INDEX.exists():
@@ -171,6 +229,12 @@ def _fmt_in(ins, mult=1):
 
 
 def find(words):
+    if _use_mod():
+        reply = _tools("/find", q=" ".join(words)) or {}
+        items = reply.get("items") or []
+        if not items:
+            return f"No item matching {' '.join(words)!r} in the game."
+        return "\n".join(f"{i['id']}  ({i['name']})" for i in items)
     idx = index()
     q = [w.lower() for w in words]
     hits = []
@@ -194,7 +258,8 @@ def show(item, n=6):
     lines = [f"{item}: {len(rs)} recipes"]
     for r in _rank(rs)[:n]:
         also = f" (+ {', '.join(f'{c} {o}' for o, c in r['also'])})" if r["also"] else ""
-        lines.append(f"- {r['type']} makes {r['makes']}{also}: {_fmt_in(r['in'])}   [{r['id']}]")
+        where = r.get("label") or f"{r['type']}   [{r['id']}]"
+        lines.append(f"- {where} makes {r['makes']}{also}: {_fmt_in(r['in'])}")
     return "\n".join(lines)
 
 
@@ -214,7 +279,7 @@ def need(targets, depth=3):
                 or BASE.search(alt.split(":")[-1]) or not craftable(alt)):
             totals[ref] += count
             if alt in idx and not ref.startswith("#"):
-                kinds = sorted({r["type"] for r in idx[alt] if r["type"] not in CRAFTING})
+                kinds = sorted({r.get("label", r["type"]) for r in idx[alt] if r["type"] not in CRAFTING})
                 made_in[ref] = kinds[:3] or ["crafting table"]
             return
         r = _rank([r for r in idx[alt] if r["type"] in CRAFTING])[0]
@@ -254,6 +319,7 @@ def update():
 
 
 def main(argv):
+    argv = [a for a in argv if a != "--local"]
     if not argv or argv[0] in ("-h", "--help"):
         return __doc__
     cmd, rest = argv[0], argv[1:]
