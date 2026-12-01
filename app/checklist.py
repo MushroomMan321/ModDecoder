@@ -70,28 +70,85 @@ def _tokens(text):
     return out
 
 
-def split_answer(text):
-    """'spoken words @@CHECKLIST {...}' -> ('spoken words', [op dicts])."""
-    i = text.find(MARK)
-    if i < 0:
-        return text.strip(), []
-    spoken, rest = text[:i].strip(), text[i + len(MARK):]
-    ops, dec = [], json.JSONDecoder()
+_OP_KEYS = {"set", "check", "uncheck", "add", "remove", "rename", "clear", "hide", "show"}
+
+
+def _balanced(s, start):
+    """End index (exclusive) of the {...} or [...] starting at s[start], or -1."""
+    depth, quote = 0, None
+    for i in range(start, len(s)):
+        c = s[i]
+        if quote:
+            if c == "\\":
+                continue
+            if c == quote and s[i - 1] != "\\":
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _loads_lenient(chunk):
+    """JSON, or what weaker models write instead: single quotes, Python True/False/None, trailing commas."""
+    try:
+        return json.loads(chunk)
+    except ValueError:
+        pass
+    import ast
+    try:
+        fixed = re.sub(r",\s*([}\]])", r"\1", chunk)
+        fixed = re.sub(r"\btrue\b", "True", re.sub(r"\bfalse\b", "False", re.sub(r"\bnull\b", "None", fixed)))
+        return ast.literal_eval(fixed)
+    except (ValueError, SyntaxError):
+        return None
+
+
+def _ops_after(rest):
+    ops = []
     while True:
-        j = rest.find("{")
-        k = rest.find("[")
-        starts = [x for x in (j, k) if x >= 0]
+        starts = [x for x in (rest.find("{"), rest.find("[")) if x >= 0]
         if not starts:
             break
-        try:
-            obj, end = dec.raw_decode(rest[min(starts):])
-        except ValueError:
+        st = min(starts)
+        end = _balanced(rest, st)
+        if end < 0:
+            break
+        obj = _loads_lenient(rest[st:end])
+        if obj is None:
             break
         ops += obj if isinstance(obj, list) else [obj]
-        rest = rest[min(starts) + end:]
-        if MARK in rest:
-            rest = rest[rest.find(MARK) + len(MARK):]
-    return spoken, ops
+        rest = rest[end:]
+        m = rest.upper().find(MARK)
+        if m >= 0:
+            rest = rest[m + len(MARK):]
+    return ops
+
+
+def split_answer(text):
+    """'spoken words @@CHECKLIST {...}' -> ('spoken words', [op dicts]). Tolerant of what weaker (local) models
+    write: any letter case for the marker, single quotes, trailing commas, a ```json fence around it, or a bare
+    checklist op object with no marker at all."""
+    i = text.upper().find(MARK)
+    if i >= 0:
+        spoken = text[:i].replace("```json", "").replace("```", "").strip()
+        return spoken, _ops_after(text[i + len(MARK):])
+    # no marker: a bare {"set": ...} / {"check": [...]} object (often in a ``` fence) still counts
+    for m in re.finditer(r"\{", text):
+        end = _balanced(text, m.start())
+        if end < 0:
+            continue
+        obj = _loads_lenient(text[m.start():end])
+        if isinstance(obj, dict) and obj.keys() & _OP_KEYS and (
+                isinstance(obj.get("set"), dict) or any(isinstance(obj.get(k), (list, bool, str)) for k in _OP_KEYS)):
+            spoken = text[:m.start()].replace("```json", "").replace("```", "").strip()
+            return spoken, [obj]
+    return text.strip(), []
 
 
 class SpokenFilter:
@@ -106,7 +163,7 @@ class SpokenFilter:
         if self.cut:
             return
         s = self.pending + delta
-        i = s.find(MARK)
+        i = s.upper().find(MARK)
         if i >= 0:
             self.cut = True
             self.pending = ""
@@ -115,7 +172,7 @@ class SpokenFilter:
             return
         keep = 0
         for k in range(min(len(MARK) - 1, len(s)), 0, -1):
-            if MARK.startswith(s[-k:]):
+            if MARK.startswith(s[-k:].upper()):
                 keep = k
                 break
         self.pending = s[len(s) - keep:] if keep else ""

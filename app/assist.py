@@ -31,6 +31,8 @@ Claude backend (settings "backend"):
   "auto" -> the API if a key is set (ANTHROPIC_API_KEY or api_key.txt next to this file, ~3 s), else the
             claude CLI with your Claude Code sign-in (~7 s)
   "api" / "cli" to force one.
+  "local" -> a local model on any OpenAI-compatible server (Ollama, LM Studio, llama.cpp, vLLM): "local_url",
+            "local_model". Nothing goes to Claude then (also not the pinned-note summaries); no web search.
 
 Run:  python assist.py           (normal)
       python assist.py --test "why is my crafting CPU not starting"   (no mic: one typed question)
@@ -42,6 +44,7 @@ Test options (combine with the normal run):
       --wav-in <file>     while push-to-talk is held, "hear" this WAV (played in at real time) instead of the mic;
                           a,b,c = one file per key press, in turn
       --tts-out <file>    write each spoken answer to this WAV instead of playing it ("{n}" in the name: numbered)
+      --shot-in <image>   use this image as the game screenshot (tests: never captures the screen)
 Settings: settings.json next to this file (made on first run).
 """
 
@@ -73,6 +76,7 @@ WORK.mkdir(parents=True, exist_ok=True)
 
 SETTINGS = Path(_arg("--settings")) if _arg("--settings") else HERE / "settings.json"
 WAV_IN = _arg("--wav-in")
+SHOT_IN = _arg("--shot-in")
 TTS_OUT = _arg("--tts-out")
 
 DEFAULTS = {
@@ -110,6 +114,14 @@ DEFAULTS = {
     "note_summary_timeout": 15,  # seconds to wait for Claude's two-line version of a pinned note
     "fake_delay": 3,          # backend "fake" (tests): seconds before its canned answer
     "fake_tool": "",          # backend "fake": pretend to use this tool first ("Bash", "WebSearch")
+    # backend "local": a model on an OpenAI-compatible server (Ollama, LM Studio, llama.cpp llama-server, vLLM)
+    "local_url": "http://127.0.0.1:11434/v1",  # Ollama; LM Studio: http://127.0.0.1:1234/v1
+    "local_model": "",        # as the server names it, e.g. "bonsai-2:9b"
+    "local_api_key": "",      # only if your server wants one (sent as a Bearer token)
+    "local_vision": "auto",   # send the screenshot: true / false / "auto" (try, stop if the model refuses)
+    "local_tools": True,      # recipe lookups as function tools (needs a model with tool support)
+    "local_max_tokens": 800,
+    "local_timeout": 60,      # seconds the server may go quiet before the answer is given up
 }
 
 VK = {"XBUTTON1": 0x05, "XBUTTON2": 0x06, "MBUTTON": 0x04, "SCROLL": 0x91, "PAUSE": 0x13, "INSERT": 0x2D,
@@ -567,6 +579,8 @@ CROP_W, CROP_H = 900, 560  # close-up at full resolution around the mouse (GUIs)
 
 def screenshot():
     """Returns {"images": [whole game shrunk, sharp close-up], "world": None (filled in by the world lookup)}."""
+    if SHOT_IN:  # tests: a fixed picture instead of the screen
+        return {"images": [Path(SHOT_IN), Path(SHOT_IN)], "world": None, "minecraft": True}
     import win32api
     import win32gui
     from PIL import ImageGrab
@@ -1118,6 +1132,7 @@ def ask_cli(question, shot, on_text=lambda t: None):
 
 from checklist import Checklist, SpokenFilter, parse_inv, split_answer  # noqa: E402
 from history import Feedback, History, local_command, new_id  # noqa: E402
+import local_llm  # noqa: E402
 HISTORY = History(WORK / "history.jsonl", keep=int(S.get("history_keep", 50)))
 FEEDBACK = Feedback(WORK / "feedback.jsonl")
 CHECK = Checklist(WORK / "checklist.json", overlay_checklist, log)
@@ -1234,6 +1249,208 @@ def checklist_poller():
             log("checklist poll failed:", repr(e))
 
 
+# ---------- local models (backend "local": any OpenAI-compatible server) ----------
+
+LOCAL = {"vision": None, "tools": None, "hold": {}}  # what the server turned out to accept; the live request
+
+
+def local_system_prompt(tools):
+    """A shorter, more explicit prompt for local models (they follow long prompts less well)."""
+    recipes = (
+        "Recipes: you have tools that read this pack's real recipes (what JEI shows): recipes_find (words -> item "
+        "ids), recipes_show (an item id -> the recipes and machines that make it) and recipes_need (item ids and "
+        "counts -> crafting steps and totals). Use them when they ask what something needs or how it's made, and "
+        "before putting recipe counts in a checklist. Before the first lookup, write \"Let me check the recipes.\"\n"
+        if tools else
+        "Recipes: you can't look recipes up. If you're not sure of a recipe in this pack, say \"check JEI\".\n")
+    return (
+        f"You are a voice co-pilot for someone playing {S['pack'] or 'a modded Minecraft pack'}. They ask out "
+        "loud and your reply is read aloud in their headset.\n"
+        "Rules for every reply:\n"
+        "- One to three short sentences, at most 50 words. Plain spoken words: no markdown, no lists, no "
+        "asterisks, no emoji, no links.\n"
+        "- The game data in the message is exact. Trust it over the picture and over what you remember.\n"
+        "- If you are not sure how something works in this modpack, say so briefly instead of guessing.\n"
+        "- You can't search the web.\n"
+        + recipes +
+        "Checklist: only when they ask for a checklist, a plan or build steps, or to change the checklist. Say one "
+        "short sentence, then on its own line write @@CHECKLIST followed by one line of JSON with double quotes. "
+        "Examples:\n"
+        '@@CHECKLIST {"set": {"title": "Piston", "items": [{"text": "Get 4 cobblestone", "need": '
+        '{"minecraft:cobblestone": 4}}, {"text": "Craft the piston"}]}}\n'
+        '@@CHECKLIST {"check": [2]}   (also "uncheck" or "remove" with step numbers)\n'
+        '@@CHECKLIST {"hide": true}   (also {"show": true} or {"clear": true})\n'
+        "Use \"need\" only with item ids you see in the game data or a recipe tool result (or a tag like "
+        "\"#c:ingots/iron\"); otherwise leave it out.\n"
+        "Notes about this pack (may be for another version):\n\n" + _context_notes()
+    )
+
+
+RECIPE_TOOLS = [
+    {"type": "function", "function": {
+        "name": "recipes_find", "description": "Find item ids by name in this modpack.",
+        "parameters": {"type": "object", "properties": {"words": {"type": "string", "description": "e.g. turbine casing"}},
+                       "required": ["words"]}}},
+    {"type": "function", "function": {
+        "name": "recipes_show", "description": "The recipes and machines that make an item (what JEI shows).",
+        "parameters": {"type": "object", "properties": {"item": {"type": "string", "description": "item id, e.g. minecraft:piston"}},
+                       "required": ["item"]}}},
+    {"type": "function", "function": {
+        "name": "recipes_need", "description": "Crafting steps and the total raw materials for some items.",
+        "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {
+            "type": "object", "properties": {"item": {"type": "string"}, "count": {"type": "integer"}},
+            "required": ["item"]}}}, "required": ["items"]}}},
+]
+
+
+def run_recipe_tool(name, args):
+    """The same lookups as `python recipes.py find|show|need`, in-process: through the mod's JEI data (the tools
+    endpoint) when a mod is connected, else the recipe export."""
+    import recipes as R
+    R.TOOLS = os.environ.get("MODDECODER_TOOLS", R.TOOLS)
+    try:
+        if name == "recipes_find":
+            out = R.find(str(args.get("words", "")).split())
+        elif name == "recipes_show":
+            out = R.show(str(args.get("item", "")).strip())
+        elif name == "recipes_need":
+            pairs = [(str(i.get("item", "")), int(i.get("count") or 1)) for i in args.get("items") or []
+                     if isinstance(i, dict)]
+            out = R.need(pairs) if pairs else "No items given."
+        else:
+            out = f"Unknown tool {name}."
+    except SystemExit as e:  # recipes.py exits with a message when there is no recipe data at all
+        out = str(e)
+    except Exception as e:
+        out = f"The lookup failed: {e!r}"
+    return str(out)[:4000]
+
+
+def local_user_content(question, shot, vision):
+    """The same text as the Claude message (screenshot note, game data, checklist, question), as OpenAI parts."""
+    if vision and shot.get("images"):
+        text = message_content(question, {**shot, "images": [], "no_screenshot": None})[-1]["text"]
+        text = text.replace("No screenshot this time (they turned screenshots off); go by the game data.\n",
+                            "Image 1: their whole game screen (shrunk). Image 2: a close-up around the crosshair "
+                            "or the mouse.\n")
+        return [{"type": "text", "text": text}] + [local_llm.image_part(p) for p in shot["images"]]
+    why = shot.get("no_screenshot") or ("the local model can't see images" if not vision else "none was taken")
+    return message_content(question, {**shot, "images": [], "no_screenshot": why})[-1]["text"]
+
+
+def _local_payload(messages, tools):
+    p = {"model": S["local_model"], "messages": messages, "max_tokens": int(S.get("local_max_tokens") or 800),
+         "temperature": 0.3}
+    if tools:
+        p["tools"] = RECIPE_TOOLS
+    return p
+
+
+def _local_chat(messages, tools, on_text):
+    return local_llm.chat(S["local_url"], _local_payload(messages, tools), on_text, S.get("local_api_key") or "",
+                          float(S.get("local_timeout") or 60), LOCAL["hold"])
+
+
+def ask_local(question, shot, on_text):
+    """One answer from the local model, streamed to on_text. Recipe tools in a loop (at most 4 rounds); falls back
+    once if the server rejects images or tools; no web search (it says so)."""
+    vision_setting = S.get("local_vision", "auto")
+    vision = vision_setting is True or (vision_setting == "auto" and LOCAL["vision"] is not False)
+    tools = bool(S.get("local_tools", True)) and LOCAL["tools"] is not False
+    shown = []
+    filt = local_llm.ThinkFilter(local_llm.PlainText(lambda t: (shown.append(t), on_text(t))[1]))
+    if SEARCH_ASKED.search(question):
+        # no web search with a local model: say so first, then answer from what it knows
+        on_text("Web search needs the Claude backend, so this is from what I know. ")
+        shown.append("Web search needs the Claude backend, so this is from what I know. ")
+        question += ("\n(They asked you to look this up, but you can't search the web: answer from what you know "
+                     "and don't pretend you searched.)")
+    msgs = [{"role": "system", "content": local_system_prompt(tools)}]
+    for q, a in history[-S["history"]:]:
+        msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+    msgs.append({"role": "user", "content": local_user_content(question, shot, vision)})
+    raw = []
+    for rnd in range(5):  # up to 4 rounds of tool calls, then a final answer without tools
+        use_tools = tools and rnd < 4
+        try:
+            r = _local_chat(msgs, use_tools, lambda d: (raw.append(d), ACTIVITY.pop("tool", None), filt.feed(d)))
+        except local_llm.LocalError as e:
+            if not e.status:
+                raise
+            if use_tools and LOCAL["tools"] is None and (local_llm.mentions(e, "tool", "function") or not vision):
+                LOCAL["tools"] = False
+                log(f"local model rejected tools ({e}); answering without recipe lookups from now on")
+                tools = False
+                msgs[0]["content"] = local_system_prompt(False)
+                continue
+            if vision and vision_setting == "auto" and LOCAL["vision"] is None:
+                LOCAL["vision"] = False
+                vision = False
+                log(f"local model rejected the screenshot ({e}); sending none from now on")
+                msgs[-1] = {"role": "user", "content": local_user_content(question, shot, False)}
+                continue
+            raise
+        if vision and vision_setting == "auto":
+            LOCAL["vision"] = True
+        if use_tools:
+            LOCAL["tools"] = LOCAL["tools"] if LOCAL["tools"] is not None else True
+        calls = [c for c in r["tool_calls"] if c.get("name")]
+        if not calls:
+            break
+        msgs.append({"role": "assistant", "content": r["text"] or None, "tool_calls": [
+            {"id": c["id"] or f"call_{rnd}_{i}", "type": "function",
+             "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}} for i, c in enumerate(calls)]})
+        ACTIVITY["tool"] = "recipes"  # progress in the box: "Checking recipes... N s"
+        for i, c in enumerate(calls):
+            try:
+                args = json.loads(c["arguments"] or "{}")
+            except ValueError:
+                args = {}
+            result = run_recipe_tool(c["name"], args if isinstance(args, dict) else {})
+            log(f"local model used {c['name']}: {json.dumps(args)[:120]} -> {result.splitlines()[0][:100] if result else ''}")
+            msgs.append({"role": "tool", "tool_call_id": c["id"] or f"call_{rnd}_{i}", "content": result})
+        # "Checking recipes" stays up until the model's next words arrive (cleared in the on_text above)
+    filt.finish()
+    text = "".join(shown).strip()
+    # checklist ops can sit in raw text the filters dropped (a ```json fence without the marker): keep them
+    raw_text = "".join(raw)
+    if MARK_RE.search(raw_text) and not MARK_RE.search(text):
+        text += "\n" + raw_text[MARK_RE.search(raw_text).start():]
+    elif "@@" not in text and split_answer(raw_text)[1]:
+        text += "\n@@CHECKLIST " + json.dumps(split_answer(raw_text)[1])
+    return text
+
+
+MARK_RE = re.compile(r"@@CHECKLIST", re.I)
+
+
+def local_complete(system, prompt, max_tokens=200):
+    """A short, text-only answer (pinned-note summaries) from the local model."""
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    out = []
+    p = _local_payload(msgs, False)
+    p["max_tokens"] = max_tokens
+    local_llm.chat(S["local_url"], p, out.append, S.get("local_api_key") or "", float(S.get("local_timeout") or 60))
+    text = []
+    f = local_llm.ThinkFilter(local_llm.PlainText(text.append))
+    f.feed("".join(out))
+    f.finish()
+    return "".join(text).strip()
+
+
+def local_warm():
+    """Loads the model into memory now (Ollama loads on the first request, which can take 10-30 s)."""
+    t = time.time()
+    try:
+        p = _local_payload([{"role": "user", "content": "Reply with OK."}], False)
+        p["max_tokens"] = 1
+        local_llm.chat(S["local_url"], p, lambda d: None, S.get("local_api_key") or "", 120)
+        log(f"local model {S['local_model']} ready at {S['local_url']} ({time.time() - t:.1f}s)")
+    except Exception as e:
+        log(f"local model not reachable at {S['local_url']} ({e}). Is Ollama / LM Studio running, and is "
+            f"\"{S['local_model']}\" downloaded?")
+
+
 def use_api():
     return S["backend"] == "api" or (S["backend"] == "auto" and _have_api_key())
 
@@ -1256,6 +1473,8 @@ def ask_fake(question, shot, on_text):
 def ask(question, shot, on_text):
     if S["backend"] == "fake":
         return ask_fake(question, shot, on_text)
+    if S["backend"] == "local":
+        return ask_local(question, shot, on_text)
     if use_api():
         a = ask_api(question, shot)
         on_text(a)
@@ -1478,13 +1697,17 @@ def cancel_current(reason):
 def _abandon_sessions():
     """Kills the Claude CLI sessions that are mid-answer (an abandoned answer never shows up later) and opens fresh
     ones in the background, so the next question doesn't wait for the start-up."""
+    req = LOCAL["hold"].get("req")
+    if req:
+        req.abort()  # a local model's answer: just stop the HTTP stream (there is no session to restart)
     for s in (CLI, SEARCH_CLI):
         if s.in_use:
             s.close()
             threading.Thread(target=s.warm, daemon=True).start()
 
 
-TOOL_STATUS = {"Bash": "Checking recipes", "WebSearch": "Searching the web", "WebFetch": "Reading a web page"}
+TOOL_STATUS = {"Bash": "Checking recipes", "recipes": "Checking recipes", "WebSearch": "Searching the web",
+               "WebFetch": "Reading a web page"}
 
 
 def _status(elapsed):
@@ -1660,7 +1883,8 @@ def _remember(job, world, q, a, outcome, feedback_only=False, voice=None):
         HISTORY.add(world, job.id, q, a)
         LAST["id"] = job.id
     FEEDBACK.add(type="answer", id=job.id, world=world, q=q, a=a, outcome=outcome, source=job.source,
-                 timings=dict(job.timings), backend=S["backend"], model=S["model"])
+                 timings=dict(job.timings), backend=S["backend"],
+                 model=S["local_model"] if S["backend"] == "local" else S["model"])
 
 
 LAST = {"id": None}  # the last answered question's id (what "pin that" pins)
@@ -1691,6 +1915,8 @@ def summarize(q, a, timeout):
             if S["backend"] == "fake":
                 time.sleep(float(S.get("fake_delay", 2)) / 4)
                 out["t"] = " ".join(a.split()[:12])
+            elif S["backend"] == "local":  # no hidden Claude calls in local mode
+                out["t"] = local_complete(NOTE_SYSTEM, prompt, 120)
             elif use_api():
                 import anthropic
                 resp = anthropic.Anthropic().messages.create(
@@ -1823,13 +2049,19 @@ def main():
     if S["live_transcript"]:
         transcribe(np.zeros(1600, dtype="float32"), model=S["live_whisper_model"])
     _synth("Ready.")
-    if not use_api() and S["backend"] != "fake":
+    if S["backend"] == "local":
+        if not S.get("local_model"):
+            log('backend "local" needs "local_model" in settings.json (e.g. "bonsai-2:9b"); see the README')
+        threading.Thread(target=local_warm, daemon=True).start()  # load the model now, not on the first question
+    elif not use_api() and S["backend"] != "fake":
         CLI.warm()  # open the Claude session now so the first question doesn't pay for it
         threading.Thread(target=SEARCH_CLI.warm, daemon=True).start()  # and the web-search one
     backend = S["backend"] if S["backend"] != "auto" else ("api" if _have_api_key() else "cli")
+    if backend == "local":
+        backend = f"local ({S.get('local_model')} at {S.get('local_url')})"
     keys = S["hotkeys"] + (["the mod's key"] if S["mod_ws"] else [])
-    log(f"ready. hold {' or '.join(keys)} and ask. backend={backend} model={S['model']} "
-        f"time limit {S.get('time_limit')} s")
+    model = "" if S["backend"] == "local" else f" model={S['model']}"
+    log(f"ready. hold {' or '.join(keys)} and ask. backend={backend}{model} time limit {S.get('time_limit')} s")
     threading.Thread(target=checklist_poller, daemon=True).start()
     rec = WavRecorder(WAV_IN) if WAV_IN else Recorder()
     while True:

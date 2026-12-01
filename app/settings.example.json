@@ -25,5 +25,12 @@
   "ae2_drives": [],
   "ae2_dim": "minecraft:overworld",
   "ae2_poll": 15,
-  "checklist_speak": true
+  "checklist_speak": true,
+  "local_url": "http://127.0.0.1:11434/v1",
+  "local_model": "",
+  "local_api_key": "",
+  "local_vision": "auto",
+  "local_tools": true,
+  "local_max_tokens": 800,
+  "local_timeout": 60
 }

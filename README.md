@@ -13,7 +13,7 @@ ModDecoder has two parts that run on your PC:
 - **The mod** (`mod/`): a client-only NeoForge mod. It adds the push-to-talk key, draws the answer box, notes and
   checklist in game, and reads the game state and JEI recipes. Servers don't need it.
 - **The app** (`app/`): a small Python program. It records your question, turns it into text on your PC, asks
-  Claude, and reads the answer aloud. The mod talks to it over a local connection (`127.0.0.1`, nothing is opened
+  Claude (or a model running on your own PC), and reads the answer aloud. The mod talks to it over a local connection (`127.0.0.1`, nothing is opened
   to the internet or your network).
 
 **Status:** early and private. Tested in a NeoForge dev client with JEI. Not yet tested with a real microphone
@@ -68,6 +68,9 @@ or inside a full modpack. See the [roadmap](#roadmap).
   - **An Anthropic API key** from the [Claude Console](https://console.anthropic.com/), billed per question. Faster
     to answer simple questions, but it can't look up recipes or search the web yet, and the voice waits for the
     whole answer.
+- **Or, instead of Claude, a local model** on your own PC with [Ollama](https://ollama.com) or
+  [LM Studio](https://lmstudio.ai). Free and private, but less accurate about modded content, and you need a
+  graphics card with enough memory. See [Using a local model instead of Claude](#using-a-local-model-instead-of-claude).
 
 ## Setup
 
@@ -94,7 +97,8 @@ set the `ANTHROPIC_API_KEY` environment variable, or paste the key into a file n
 `app` folder. Never share that file. It's already in `.gitignore`.
 
 If both are set up, the API key wins. To force one, set `"backend"` in `settings.json` to `"cli"` (Claude Code)
-or `"api"`.
+or `"api"`. To use a model on your own PC instead, see
+[Using a local model instead of Claude](#using-a-local-model-instead-of-claude).
 
 ### 2. Set up the app (the local server)
 
@@ -138,6 +142,66 @@ for a few seconds.
 ### 4. Ask
 
 Hold **Home**, ask "what am I looking at?", and let go.
+
+### Using a local model instead of Claude
+
+ModDecoder can use a model that runs on your own PC, through any server that speaks the OpenAI Chat Completions
+API: Ollama, LM Studio, llama.cpp's `llama-server` or vLLM. Nothing is sent to Claude then.
+
+Be realistic about it:
+- Local models know much less about modded Minecraft than Claude. Expect more wrong or vague answers about mods.
+  Recipe lookups help a lot here, because the recipes come from JEI, not from the model.
+- Speed depends on your graphics card. A model that doesn't fit in its memory runs partly on the CPU and gets
+  very slow.
+- Web search isn't available. If you say "look it up", it answers from what it knows and tells you that web search
+  needs the Claude backend.
+
+**With Ollama:**
+
+1. Install Ollama from [ollama.com/download](https://ollama.com/download) and start it.
+2. Download a model (see the table below), for example:
+   ```powershell
+   ollama pull bonsai-2:9b
+   ```
+3. Check it works: `ollama run bonsai-2:9b "say hi"`.
+4. In `app/settings.json`, set:
+   ```json
+   "backend": "local",
+   "local_url": "http://127.0.0.1:11434/v1",
+   "local_model": "bonsai-2:9b"
+   ```
+5. Start `python assist.py`. It loads the model when it starts and prints `local model ... ready`.
+
+**With LM Studio:** download a model in LM Studio, then start its local server (Developer tab, port 1234). Set
+`"local_url": "http://127.0.0.1:1234/v1"` and `"local_model"` to the model's name as LM Studio shows it.
+
+**Which model.** Pick a model with both **vision** (so it can see the screenshot) and **tools** (so it can look
+up recipes). These all have both, according to their pages on ollama.com (checked December 2026):
+
+| Graphics card memory | Model | Download | Notes |
+|---|---|---|---|
+| About 8 GB | `bonsai-2:9b` | 3.2 GB | Leaves room for the screenshot and notes. `nemotron-3.5-bolt:e4b` (7.2-7.9 GB) is an alternative. |
+| 12-16 GB | `bonsai-2:27b` | 8.3 GB | A bigger model, still with room to spare. |
+| 24 GB or more | `qwen3.8:27b` or `muse-glimmer:30b` | 18 GB | Its page says muse-glimmer has "reliable tool use". |
+
+The download size is a rough guide: the model also needs memory for the question, the screenshot and the notes.
+Models with "thinking" take a little longer before the first word.
+
+Ollama sets the model's context length itself. Its OpenAI API can't change it (see
+[Ollama's docs](https://docs.ollama.com/openai)). If answers seem to ignore the game data or your notes, raise
+`num_ctx` for the model as Ollama's docs describe.
+
+**AMD graphics cards (for example the RX 9070 XT).** What the docs say, as of December 2026:
+- **Ollama:** Ollama's [GPU page](https://docs.ollama.com/gpu) lists Radeon RX 7000 cards for its ROCm support on
+  Windows, but not the RX 9000 series. The RX 9070 XT is only listed for Linux. The same page says Ollama also
+  runs on other GPUs through Vulkan, which is on by default on Windows. So a 9070 XT should work with Ollama on
+  Windows through Vulkan, but that isn't tested here.
+- **AMD:** AMD's [HIP SDK for Windows](https://rocm.docs.amd.com/projects/install-on-windows/en/latest/reference/system-requirements.html)
+  (7.2) does list the RX 9070 XT (gfx1201) as supported.
+- **LM Studio:** LM Studio's docs say it runs models with llama.cpp, but don't say which AMD cards it supports.
+  Check the GPU runtime it offers in its settings.
+
+With 16 GB, an RX 9070 XT fits the 12-16 GB row above.
 
 ## Using it
 
@@ -190,7 +254,11 @@ These are under **Controls > Key Binds > ModDecoder**. Only push-to-talk is boun
 
 | Setting | What it controls |
 |---|---|
-| `backend`, `model`, `effort` | Which Claude mode and model answer (`"auto"` = API key if set, else Claude Code) |
+| `backend`, `model`, `effort` | Which Claude mode and model answer (`"auto"` = API key if set, else Claude Code; `"local"` = a model on your PC) |
+| `local_url`, `local_model` | For `"local"`: the server's address (Ollama `http://127.0.0.1:11434/v1`, LM Studio `http://127.0.0.1:1234/v1`) and the model's name |
+| `local_vision` | Send the screenshot to the local model: `true`, `false`, or `"auto"` (try it, and stop if the model refuses images) |
+| `local_tools` | Let the local model look up recipes (needs a model with tool support; turned off by itself if the server refuses) |
+| `local_api_key`, `local_max_tokens`, `local_timeout` | Only if your server needs a key; the longest answer; seconds the server may go quiet |
 | `voice`, `speaker`, `mic` | The voice, and which output and input devices to use |
 | `whisper_model`, `live_transcript`, `live_whisper_model` | Speech recognition, and showing your words while you talk |
 | `hotkeys` | Push-to-talk keys that work from any window (`[]` = only the mod's key) |
@@ -210,6 +278,8 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
 - Each question sends the text, a screenshot of the game window and the game data listed above to Anthropic
   (Claude). You can turn the screenshot and the world data off in the settings.
 - The spoken answer is made by Microsoft's Edge voice service, which receives the answer text.
+- With a local model (`"backend": "local"`), the question, screenshot and game data stay on your PC. Only the
+  answer text goes online, to the Edge voice service.
 - History, notes and ratings stay on your PC (`app/work/`, `config/moddecoder/`).
 
 ## Troubleshooting
@@ -222,6 +292,10 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
 | It mishears mod names | Add the names to a file in `app/context/`, or switch `whisper_model` to a larger model (slower). |
 | Recipes say "no recipe viewer" | Install JEI. API-key mode can't look up recipes yet; use Claude Code. |
 | The voice starts late | The voice comes from Microsoft's online service, which is sometimes slow. The text in the box is always first. |
+| "local model not reachable" | Start Ollama or LM Studio (and LM Studio's local server). Check `local_url`, and that `local_model` is downloaded: `ollama list`. |
+| Local model is very slow | The model doesn't fit in your graphics card's memory. Pick a smaller one from the table above. |
+| "local model rejected tools" or "rejected the screenshot" in the app window | The model can't do that. It still answers, without recipe lookups or without the screenshot. Pick a model with tools and vision for both. |
+| The first local answer says "That took too long" | The model was still loading. Ask again, or raise `time_limit`. |
 
 ## Roadmap
 
@@ -231,12 +305,15 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
       and in single player with no server setup.
 - [x] Step 3: cancel and time limit, progress in the box, pinned notes, history, checklist panel, settings
       screen, typed questions, ratings.
+- [x] Local models (Ollama, LM Studio, llama.cpp, vLLM): streamed answers, screenshot, recipe lookups through
+      JEI. Tested only with a stand-in server so far, not yet with a real model.
 
 **Next**
 - [ ] Test with a real microphone in a full modpack (FTB Evolution 2), and fix what it finds.
 - [ ] Measure and cut the time from letting go to the first spoken word.
 - [ ] Start the app from the game (a button in the settings screen), so you don't need a terminal.
 - [ ] A first-run setup check: Claude sign-in, mic level and voice test.
+- [ ] Try local models for real (an RX 9070 XT with Ollama), and tune the prompt for them.
 
 **Planned**
 - [ ] World memory: remember your bases, where machines are and what feeds what, so you can ask "where's my ME

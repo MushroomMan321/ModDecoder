@@ -19,9 +19,11 @@ ModDecoder, see the [README](../README.md).
 |---|---|
 | `python tools/fake_app.py` | Serves `ws://127.0.0.1:8771` and cycles the box through listening, thinking, answer and hide. Use it to test the mod in a dev client. |
 | `python tools/fake_mod.py` | Connects the way the mod does, sends hello and a push-to-talk press, and prints what it receives. |
-| `python assist.py --settings <file> --wav-in <file.wav> --tts-out <file.wav>` | The full app, but the push-to-talk key "hears" the WAV (fed in at real time) instead of the mic, and the spoken answer is written to a file instead of played. `--settings` reads a separate settings file and never writes it. |
+| `python assist.py --settings <file> --wav-in <file.wav> --tts-out <file.wav>` | The full app, but the push-to-talk key "hears" the WAV (fed in at real time) instead of the mic, and the spoken answer is written to a file instead of played. `--settings` reads a separate settings file and never writes it. `--shot-in <image>` uses a fixed picture as the game screenshot, so tests never capture the screen. |
 | `python tools/make_wav.py "How do I ...?" q.wav` | Speaks a test question into a WAV with Edge TTS. |
 | `python tools/e2e_drive.py --out ../test-output --size 1280x720` | Against a running dev client and app: focuses the game, holds the real Home key (SendInput), and screenshots the window at idle, Listening, Thinking, answer and after the box hides. Timings go to `e2e-events.json`. |
+| `python tools/fake_openai.py [--reject-images] [--reject-tools]` | A stand-in OpenAI-compatible server for `"backend": "local"`. It streams answers, makes a scripted recipe tool call for "piston", writes a checklist the way weak models do, and can refuse images or tools. `GET /requests` shows what it received. |
+| `python tools/test_local.py` | Offline checks for the local backend against `fake_openai.py` and a fake mod: streaming into the box, the screenshot on and off, the recipe tool loop through JEI data with progress, the fallbacks when images or tools are refused, cancel and the time limit closing the stream, the pinned-note summary and "look it up", and that no Claude session starts. |
 | `python tools/test_step3.py` | Offline checks for cancelling, progress, the time limit (a slow fake backend), pin and dismiss, history, ratings and typed questions. It runs the real `assist.py` with WAV input and a fake mod. |
 | `python tools/test_step2.py` | Runs the offline checks of the mod link (state, inventory pushes, tag counts, recipes through `recipes.py`, fallbacks) against a fake mod on spare ports. |
 | `python tools/rcon.py --password-file <server.properties> "give Dev minecraft:cobblestone 3"` | Sends server commands to a dev server that has RCON on 127.0.0.1, for setting up test worlds. The password is read from the file, never passed on the command line. |
@@ -66,4 +68,21 @@ against a fake mod.
 When a mod connects, the app sends it the latest `assist` state if that state is still current (not a hidden
 box or an old answer), along with the latest checklist. If a mod disconnects while the key is held, the app
 counts that as letting go.
+
+## Local models (`"backend": "local"`)
+
+- `app/local_llm.py` talks to any OpenAI-compatible Chat Completions server over plain HTTP (no extra packages).
+  It streams the answer (`stream: true`), collects tool calls, and can be aborted from another thread: cancel,
+  a tap and the time limit shut the socket down. There is no session to restart.
+- The local model gets a shorter, more explicit prompt (`local_system_prompt` in `assist.py`), the same game data,
+  checklist and pack notes, and the screenshot as `image_url` data URLs when `local_vision` allows.
+- Recipe lookups are function tools (`recipes_find`, `recipes_show`, `recipes_need`). They run `recipes.py`'s
+  functions in the app, so they go through the mod's JEI data like Claude's `python ../recipes.py`. At most four
+  rounds of tool calls, then a final answer.
+- If the server answers a request with an error and the request had tools or images, the app retries once without
+  them, logs it, and stops sending them for the rest of the run.
+- Weaker models' output is cleaned before the box and the voice see it: `<think>` blocks, Markdown and code fences
+  are removed. `checklist.split_answer` accepts the marker in any case, single quotes, trailing commas, a ```json
+  fence, or a bare `{"set": ...}` object with no marker.
+- Nothing calls Claude in local mode. The pinned-note summary uses the local model too.
 
