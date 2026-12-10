@@ -70,7 +70,7 @@ def _tokens(text):
     return out
 
 
-_OP_KEYS = {"set", "check", "uncheck", "add", "remove", "rename", "clear", "hide", "show"}
+_OP_KEYS = {"set", "check", "uncheck", "add", "remove", "rename", "clear", "hide", "show", "note"}
 
 
 def _balanced(s, start):

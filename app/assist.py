@@ -721,6 +721,20 @@ def message_content(question, shot):
 
 # ---------- mic + whisper ----------
 
+def log_mics():
+    """Logs the mic in use and the other mics, so "mic" in settings.json is easy to set."""
+    try:
+        import sounddevice as sd
+        api = sd.query_hostapis(sd.default.hostapi)["name"]
+        names = [d["name"] for d in sd.query_devices()
+                 if d["max_input_channels"] > 0 and sd.query_hostapis(d["hostapi"])["name"] == api]
+        i = _device("input", S["mic"])
+        using = sd.query_devices(i if i is not None else sd.default.device[0])["name"]
+        log(f"mic: {using} (others: {', '.join(n for n in names if n != using) or 'none'})")
+    except Exception as e:
+        log("mic: couldn't list the mics:", repr(e))
+
+
 def _device(kind, part):
     if not part:
         return None
@@ -908,6 +922,10 @@ def system_prompt():
         "any item in the tag counts. Only use ids and tags you are sure of (the inventory in "
         "the world data shows exact ids); leave need out otherwise. If you are unsure of a recipe or a count in "
         "this pack, make the step \"Check the recipe in JEI\" instead of guessing.\n"
+        "Notes: when they ask you to save, pin, note or remember something, pin it as a note in the corner of "
+        "their screen: say a few words (\"Pinned it.\"), then on its own line write @@CHECKLIST {\"note\": "
+        "\"ME controller: 1 engineering processor, 4 fluix crystals\"} with the note itself, under ninety "
+        "characters. That works even when the thing to save came from an earlier answer.\n"
         "Recipes: you can look up this pack's real recipes (the server's, so what JEI shows) with the Bash tool, "
         "and that is the only command you may run: `python ../recipes.py find <words>` for an item id, "
         "`python ../recipes.py show <id>` for the recipes and machines that make it, and "
@@ -1282,6 +1300,10 @@ def local_system_prompt(tools):
         '@@CHECKLIST {"hide": true}   (also {"show": true} or {"clear": true})\n'
         "Use \"need\" only with item ids you see in the game data or a recipe tool result (or a tag like "
         "\"#c:ingots/iron\"); otherwise leave it out.\n"
+        "Notes: when they ask you to save, pin, note or remember something, pin it as a note in the corner of "
+        "their screen: say a few words (\"Pinned it.\"), then on its own line write @@CHECKLIST {\"note\": "
+        "\"ME controller: 1 engineering processor, 4 fluix crystals\"} with the note itself, under ninety "
+        "characters. That works even when the thing to save came from an earlier answer.\n"
         "Notes about this pack (may be for another version):\n\n" + _context_notes()
     )
 
@@ -1748,8 +1770,14 @@ def _handle(job, audio_or_text, shot, partial):
             return
     job.timings["whisper"] = round(time.time() - t0, 2)
     if len(q) < 3:
-        job.show("hide")
-        log("heard nothing")
+        peak = 0.0 if isinstance(audio_or_text, str) or len(audio_or_text) == 0 else float(abs(audio_or_text).max())
+        log(f"heard nothing (mic peak level {peak:.4f} of 1.0; under 0.001 means the mic is muted or the wrong one)")
+        if peak < 0.001:
+            hint = ("Your mic is silent. Check it isn't muted, or set \"mic\" in app/settings.json "
+                    "to the one you talk into (the app's log lists them at start).")
+        else:
+            hint = "Didn't catch any words. Hold the key while you talk, then let go."
+        job.show("answer", "(nothing heard)", hint)
         return
     log("Q:", q)
     job.q = q
@@ -1859,6 +1887,10 @@ def _handle(job, audio_or_text, shot, partial):
     filt.finish()
     voice.finish()
     a, ops = split_answer(a or "")
+    for op in ops:
+        if isinstance(op, dict) and isinstance(op.get("note"), str) and op["note"].strip():
+            add_note(q, op.pop("note").strip())
+    ops = [op for op in ops if not (isinstance(op, dict) and not op)]
     if ops:
         try:
             log("checklist:", ", ".join(CHECK.apply(ops)) or "no change")
@@ -1940,6 +1972,14 @@ def summarize(q, a, timeout):
     text = (out.get("t") or "").strip()
     lines = [l.strip() for l in text.splitlines() if l.strip()][:2]
     return "\n".join(lines) if lines and len(" ".join(lines)) <= 160 else None
+
+
+def add_note(q, text):
+    """Pins a note the model wrote ({"note": "..."} after @@CHECKLIST): "save that as a note"."""
+    nid = new_id()
+    MODS.send({"type": "note", "action": "add", "id": nid, "q": q, "text": text[:160]})
+    log(f"note {nid} pinned by the model: {text!r}")
+    FEEDBACK.add(type="pin", id=nid, note=text)
 
 
 def pin_answer(qid, say=False, q=None, a=None):
@@ -2065,6 +2105,7 @@ def main():
         backend = f"local ({S.get('local_model')} at {S.get('local_url')})"
     keys = S["hotkeys"] + (["the mod's key"] if S["mod_ws"] else [])
     model = "" if S["backend"] == "local" else f" model={S['model']}"
+    log_mics()
     log(f"ready. hold {' or '.join(keys)} and ask. backend={backend}{model} time limit {S.get('time_limit')} s")
     threading.Thread(target=checklist_poller, daemon=True).start()
     rec = WavRecorder(WAV_IN) if WAV_IN else Recorder()
