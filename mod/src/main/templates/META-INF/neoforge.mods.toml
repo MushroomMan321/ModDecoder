@@ -1,15 +1,17 @@
 license="${mod_license}"
+issueTrackerURL="https://github.com/MushroomMan321/ModDecoder/issues"
 
 [[mods]]
 modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
 authors="MushroomMan321"
+displayURL="https://github.com/MushroomMan321/ModDecoder"
+logoFile="logo.png"
 description='''
-The in-game half of the ModDecoder voice co-pilot. Client only.
-Connects to the ModDecoder app on this PC (ws://127.0.0.1:8771 by default), adds a push-to-talk key
-(Controls > ModDecoder, default Home) and draws the co-pilot's answer box on the HUD.
-Not needed on servers.
+A voice co-pilot for modded Minecraft. Hold a key, ask out loud, and hear the answer.
+This is the in-game half: push-to-talk key, answer box, notes and build checklist, plus the game state and JEI
+recipes for the ModDecoder app running on your PC. Client only; servers don't need it.
 '''
 
 [[dependencies.${mod_id}]]
