@@ -10,8 +10,9 @@ JEI knows. It can also keep a build checklist on screen that ticks itself off as
 
 ModDecoder has two parts that run on your PC:
 
-- **The mod** (`mod/`): a client-only NeoForge mod. It adds the push-to-talk key, draws the answer box, notes and
-  checklist in game, and reads the game state and JEI recipes. Servers don't need it.
+- **The mod** (`mod/`): a NeoForge mod. It adds the push-to-talk key, draws the answer box, notes and checklist in
+  game, and reads the game state and JEI recipes. Servers don't need it, unless a modpack wants the optional
+  [Decoder Headset](#for-modpacks-and-servers).
 - **The app** (`app/`): a small Python program. It records your question, turns it into text on your PC, asks
   Claude (or a model running on your own PC), and reads the answer aloud. The mod talks to it over a local connection (`127.0.0.1`, nothing is opened
   to the internet or your network).
@@ -143,7 +144,8 @@ connections from your own PC.
 
 ### 3. Install the mod
 
-Copy `moddecoder-<version>.jar` into your instance's `mods` folder (client only) and start the game. It doesn't
+Copy `moddecoder-<version>.jar` into your instance's `mods` folder and start the game. Only your client needs it;
+a server needs it too only for the [Decoder Headset](#for-modpacks-and-servers). It doesn't
 matter whether you start the game or the app first: the mod connects on its own and reconnects if the app
 restarts.
 
@@ -305,6 +307,52 @@ Advanced settings for server-side world data (`world_ssh`, `world_rcon`, `player
 in `app/kubejs/` are only needed for AE2 network details on a server you run yourself. See
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## For modpacks and servers
+
+ModDecoder adds one optional item, the **Decoder Headset**, so a modpack can make the co-pilot something you craft
+or earn. By default nothing changes: everyone can ask, headset or not.
+
+**The headset.** `moddecoder:decoder_headset`, in the Tools & Utilities creative tab. You can wear it on your head
+like a helmet (it gives no armor). The recipe, a shaped crafting-table recipe, unlocks in the recipe book when you
+pick up a note block:
+
+```
+ I        I = any iron ingot (#c:ingots/iron)
+INI       N = note block
+ICI       C = comparator
+```
+
+To change it, override `data/moddecoder/recipe/decoder_headset.json` in a datapack or with KubeJS / CraftTweaker,
+like any recipe. The unlock is the advancement `data/moddecoder/advancement/recipes/tools/decoder_headset.json`.
+
+**Requiring it.** In the server config, `config/moddecoder-server.toml`:
+
+| Key | Default | What it does |
+|---|---|---|
+| `requireHeadset` | `false` | `true`: players need a Decoder Headset to ask. Without one, push-to-talk, typed questions and `/moddecoder ask` show "You need a Decoder Headset" and nothing is sent to the app. The answer box, checklist and notes keep working. |
+| `headsetSlot` | `"any"` | `"any"`: anywhere in the inventory, worn included. `"head"`: it must be worn. |
+
+- **Per world:** a copy of the file in a world's `serverconfig/` folder (`saves/<world>/serverconfig/` in single
+  player, `world/serverconfig/` on a server) overrides it for that world. A modpack can simply ship
+  `config/moddecoder-server.toml` with its other configs.
+- Changes apply while the server runs: saving the file sends the new rules to everyone online.
+- The mod must be on the server for this. A server without ModDecoder never requires a headset.
+
+**FTB Quests.** Use the headset as a normal quest item: an item task for `moddecoder:decoder_headset`, or a reward
+that gives it. With `requireHeadset = true`, a quest that hands it out (or teaches the recipe) is how players
+unlock the co-pilot.
+
+**Compatibility.** What has been checked so far. Rows marked "not yet tested in game" haven't been tried with a real client; they
+say what NeoForge's code leads us to expect.
+
+| Client | Server | Expected | Checked |
+|---|---|---|---|
+| ModDecoder | without ModDecoder | Joins, and asking works with no headset. | Not yet tested in game. NeoForge only refuses a client when the server has registry entries the client lacks, not the other way round, and the rules payload is optional. |
+| ModDecoder | ModDecoder, `requireHeadset = false` | Asking works with no headset. | Not yet tested in game. |
+| ModDecoder | ModDecoder, `requireHeadset = true` | "You need a Decoder Headset" until you have one; with `headsetSlot = "head"`, only a worn one counts. | Not yet tested in game. On a dedicated dev server: the config file is created, editing it is picked up live, and a world's `serverconfig/` copy overrides it. |
+| ModDecoder | ModDecoder | The recipe crafts in a crafting table and shows in JEI. | The recipe and its advancement load on a dedicated server (one more recipe and advancement than without the mod). Crafting and JEI not yet tested in game. |
+| without ModDecoder | ModDecoder | Refused: the server has an item the client doesn't. NeoForge's message for this is "The server sent registries with unknown keys: ..." | Not yet tested in game. |
+
 ## Privacy
 
 - Your voice is turned into text **on your PC** (faster-whisper). Audio is never uploaded.
@@ -342,8 +390,11 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
       screen, typed questions, ratings.
 - [x] Local models (Ollama, LM Studio, llama.cpp, vLLM): streamed answers, screenshot, recipe lookups through
       JEI. Tested with a real text-only model (Qwen on a DGX Spark); screenshots with a vision model not yet.
+- [x] 0.2.0, for modpacks: the optional Decoder Headset, its recipe and the server's `requireHeadset` rule.
+      Tested on a dedicated dev server; the in-game checks are still to do (see the compatibility table).
 
 **Next**
+- [ ] Run the headset's in-game checks (`tools/e2e_headset.py`) and update the compatibility table.
 - [ ] Test with a real microphone in a full modpack (FTB Evolution 2), and fix what it finds.
 - [ ] Measure and cut the time from letting go to the first spoken word.
 - [ ] Start the app from the game (a button in the settings screen), so you don't need a terminal.
