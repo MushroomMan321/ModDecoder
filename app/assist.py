@@ -147,7 +147,7 @@ def log(*a):
 def load_settings():
     s = dict(DEFAULTS)
     if SETTINGS.exists():
-        s.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
+        s.update(json.loads(SETTINGS.read_text(encoding="utf-8-sig")))
     elif not _arg("--settings"):
         SETTINGS.write_text(json.dumps(DEFAULTS, indent=2), encoding="utf-8")
     return s

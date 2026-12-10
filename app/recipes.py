@@ -303,7 +303,7 @@ def need(targets, depth=3):
 def update():
     """Copies the export from the server. Never runs `/kubejs export debug` (that freezes the server)."""
     settings = HERE / "settings.json"
-    s = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    s = json.loads(settings.read_text(encoding="utf-8-sig")) if settings.exists() else {}
     host, folder = s.get("world_ssh", ""), s.get("recipes_export_dir", "")
     if not host or not folder:
         sys.exit('Set "world_ssh" and "recipes_export_dir" in settings.json first, or copy the export\'s recipes/ '

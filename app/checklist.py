@@ -203,7 +203,7 @@ class Checklist:
         self.lock = threading.RLock()
         self.data = {"title": "", "items": [], "visible": True}
         try:
-            self.data.update(json.loads(path.read_text(encoding="utf-8")))
+            self.data.update(json.loads(path.read_text(encoding="utf-8-sig")))
         except Exception:
             pass
 
@@ -339,7 +339,7 @@ class Checklist:
         out = {}
         for f in sorted((self.path.parent.parent / "checklists").glob("*.json")):
             try:
-                out[f.stem] = json.loads(f.read_text(encoding="utf-8"))
+                out[f.stem] = json.loads(f.read_text(encoding="utf-8-sig"))
             except Exception as e:
                 self.log("checklist: can't read", f.name, e)
         return out
