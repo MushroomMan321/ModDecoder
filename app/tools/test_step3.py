@@ -212,6 +212,9 @@ async def scenario(mod, app):
     await mod.send({"type": "ask", "text": "how do I make a torch"})
     _, fin8 = await mod.wait_for(is_final, t8, 20)
     check("7. typed question answered", fin8 and "make a torch" in fin8["a"])
+    # The fake backend shows its last words ~50 ms before it returns; a question sent in that gap cancels this one
+    # (then it isn't "answered" for 9-11). Let it finish first.
+    await asyncio.sleep(0.5)
 
     # 8. dismiss while thinking: hidden and the answer never pops back
     t9 = time.time()

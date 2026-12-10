@@ -89,7 +89,7 @@ DEFAULTS = {
     "live_transcript": True,  # show your words in the answer box while you're still holding the key
     "live_every": 0.7,        # seconds between live transcript updates
     "live_whisper_model": "base.en",  # smaller model for the live words (~1 s a pass vs ~3.5 s for small.en)
-    "voice": "en-US-EmmaMultilingualNeural",
+    "voice": "en-US-JennyNeural",  # Multilingual voices take ~2 s longer to start every new sentence
     "mic": "",       # part of the input device name; "" = Windows default mic
     "speaker": "",   # part of the output device name; "" = Windows default output (your headset)
     "overlay": "http://127.0.0.1:8770/assist",  # optional external answer box (POST); "" = off
@@ -872,8 +872,10 @@ class LiveTranscript:
                     overlay("listening", text, qid=self.job.id if self.job else None)
 
     def stop(self):
+        """Returns the words shown so far without waiting for a pass that is still running: the final transcription
+        starts at once and runs alongside it (it can't be stopped mid-pass and took up to 3 s under load). Measured
+        with a busy CPU: 3.3 s from letting go to the final text instead of 4.6 s."""
         self.done.set()
-        self.thread.join(timeout=3)
         return self.text
 
 
@@ -1528,8 +1530,9 @@ def _synth(text):
 
 
 def _synth_hedged(text, after=1.2):
-    """Edge TTS answers in ~0.4 s, but now and then a request stalls for ~5 s. If this one isn't back after `after`
-    seconds, a second identical request is started and whichever finishes first is used."""
+    """Edge TTS answers in ~0.5-1 s (en-US-JennyNeural; "Multilingual" voices take ~2-3 s for text they haven't
+    said before), but now and then a request stalls for ~5 s. If this one isn't back after `after` seconds, a second
+    identical request is started and whichever finishes first is used."""
     done = threading.Event()
     out = {}
 
@@ -1758,6 +1761,7 @@ def handle(job, audio_or_text, shot, partial=""):
 
 def _handle(job, audio_or_text, shot, partial):
     t0 = time.time()
+    up = min(job.t_up, t0)  # key-up (a typed question: when it was asked)
     if job.cancelled.is_set():
         return
     if isinstance(audio_or_text, str):
@@ -1828,7 +1832,7 @@ def _handle(job, audio_or_text, shot, partial):
         if not job.live():
             return  # an abandoned answer never reaches the voice or the box
         if not shown:
-            job.timings["first_text"] = round(time.time() - t0, 2)
+            job.timings["first_text"] = round(time.time() - up, 2)
         voice.feed(delta)
         shown.append(delta)
         job.show("answer", q, "".join(shown), status=None)
@@ -1906,11 +1910,11 @@ def _handle(job, audio_or_text, shot, partial):
     voice.wait()
     job.phase = "done"
     if voice.first_at:
-        job.timings["first_audio"] = round(voice.first_at - t0, 2)
-    first = f"{voice.first_at - t0:.1f}s" if voice.first_at else "never"
+        job.timings["first_audio"] = round(voice.first_at - up, 2)
+    first = f"{voice.first_at - up:.1f}s" if voice.first_at else "never"
     log(f"voice started {first} after letting go (first text {job.timings.get('first_text', '-')}s, "
-        f"first sentence queued {voice.first_queued - t0 if voice.first_queued else 0:.1f}s), "
-        f"done after {time.time() - t0:.1f}s")
+        f"first sentence queued {voice.first_queued - up if voice.first_queued else 0:.1f}s), "
+        f"done after {time.time() - up:.1f}s")
     FEEDBACK.add(type="timings", id=job.id, timings=job.timings)
 
 
@@ -2093,6 +2097,9 @@ def main():
     if S["live_transcript"]:
         transcribe(np.zeros(1600, dtype="float32"), model=S["live_whisper_model"])
     _synth("Ready.")
+    if "multilingual" in S["voice"].lower():
+        log(f'voice {S["voice"]}: Multilingual voices start each new sentence ~2 s later than the others; '
+            'set "voice" to "en-US-JennyNeural" in settings.json for a faster answer')
     if S["backend"] == "local":
         if not S.get("local_model"):
             log('backend "local" needs "local_model" in settings.json (e.g. "bonsai-2:9b"); see the README')
@@ -2122,9 +2129,9 @@ def main():
             live = LiveTranscript(rec, job) if S["live_transcript"] else None
             while hotkey_held(combos):
                 time.sleep(0.02)
+            job.t_up = time.time()  # the timings "after letting go" count from here
             audio = rec.stop()
             partial = live.stop() if live else ""
-            job.t_up = time.time()
             if job.t_up - pressed < float(S.get("tap_seconds", 0.45)):
                 job.cancelled.set()
                 job.phase = "done"

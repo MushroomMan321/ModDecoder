@@ -131,7 +131,7 @@ Open `settings.json` in a text editor. The settings most people change:
 | `pack` | Your pack's name and version, e.g. `"FTB Evolution 2 1.10.1 (Minecraft 26.1.2, NeoForge)"` |
 | `hotkeys` | `[]` (the default here) uses only the mod's key, which works while the game is focused. `["HOME"]` also makes Home work from any window. |
 | `mic`, `speaker` | Part of your mic's or headset's name. Leave `""` for the Windows defaults. |
-| `voice` | Any Edge voice name, e.g. `"en-US-EmmaMultilingualNeural"` |
+| `voice` | Any Edge voice name, e.g. `"en-US-JennyNeural"` (the default) or `"en-US-AriaNeural"`. Avoid the `...MultilingualNeural` voices: Edge takes about 2 s longer to start each new sentence with them. |
 
 Then start it again with `Start ModDecoder.bat` (or `.venv\Scripts\python assist.py` in `app`).
 
