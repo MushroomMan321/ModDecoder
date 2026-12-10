@@ -30,3 +30,7 @@ mod/src/generated/**/.cache/
 
 # end-to-end test captures
 test-output/
+
+# the app's Python environment, made by Start ModDecoder.bat
+app/.venv/
+.venv/
