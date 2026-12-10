@@ -102,10 +102,26 @@ or `"api"`. To use a model on your own PC instead, see
 
 ### 2. Set up the app (the local server)
 
+Double-click **`Start ModDecoder.bat`** in the ModDecoder folder. The first time, it:
+
+1. finds Python 3.11 or newer (or tells you where to get it);
+2. makes a private Python environment in `app\.venv` and installs the app's packages into it (a few minutes,
+   once; it re-installs only when `requirements.txt` changes);
+3. creates `app\settings.json` from `settings.example.json` and asks you to set `pack` (see below);
+4. checks you're signed in to Claude (step 1), and lists the options if you aren't;
+5. starts the app.
+
+After that, double-clicking it just starts the app. If the app stops with an error, the window stays open so
+you can read it.
+
+**Or manually:**
+
 ```powershell
 cd ModDecoder\app
-pip install -r requirements.txt
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
 copy settings.example.json settings.json
+.venv\Scripts\python assist.py
 ```
 
 Open `settings.json` in a text editor. The settings most people change:
@@ -117,11 +133,7 @@ Open `settings.json` in a text editor. The settings most people change:
 | `mic`, `speaker` | Part of your mic's or headset's name. Leave `""` for the Windows defaults. |
 | `voice` | Any Edge voice name, e.g. `"en-US-EmmaMultilingualNeural"` |
 
-Then start it:
-
-```powershell
-python assist.py
-```
+Then start it again with `Start ModDecoder.bat` (or `.venv\Scripts\python assist.py` in `app`).
 
 The first start downloads the speech-recognition models (a few hundred MB, once). When it's ready it prints
 `ready. hold ... and ask.` Leave that window open while you play. You can minimize it.
@@ -170,7 +182,7 @@ Be realistic about it:
    "local_url": "http://127.0.0.1:11434/v1",
    "local_model": "bonsai-2:9b"
    ```
-5. Start `python assist.py`. It loads the model when it starts and prints `local model ... ready`.
+5. Start the app (`Start ModDecoder.bat`). It loads the model when it starts and prints `local model ... ready`.
 
 **With LM Studio:** download a model in LM Studio, then start its local server (Developer tab, port 1234). Set
 `"local_url": "http://127.0.0.1:1234/v1"` and `"local_model"` to the model's name as LM Studio shows it.
@@ -307,7 +319,9 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
 
 | Problem | Fix |
 |---|---|
-| "ModDecoder: app not connected" | Start `python assist.py` and wait for `ready.` Check `appUrl` in the mod config is `ws://127.0.0.1:8771`. |
+| `Start ModDecoder.bat` says Python wasn't found | Install Python 3.11 or newer from [python.org](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked, then run it again. |
+| Package install fails or the app won't start after a Python update | Delete the `app\.venv` folder and run `Start ModDecoder.bat` again. |
+| "ModDecoder: app not connected" | Start the app (`Start ModDecoder.bat`) and wait for `ready.` Check `appUrl` in the mod config is `ws://127.0.0.1:8771`. |
 | Nothing happens when I hold Home | Push-to-talk only works with no screen or chat open. Check the key in Controls > ModDecoder. |
 | "Claude didn't answer" | Run `claude -p "say hi"` in a terminal. If that fails, run `claude` and sign in again. |
 | It mishears mod names | Add the names to a file in `app/context/`, or switch `whisper_model` to a larger model (slower). |
@@ -350,6 +364,21 @@ in `app/kubejs/` are only needed for AE2 network details on a server you run you
 **Release**
 - [ ] Private GitHub repository with tagged releases.
 - [ ] Public GitHub page, then CurseForge and Modrinth.
+
+## Third-party services and licenses
+
+- **Claude:** you use your own Claude account or API key, under Anthropic's
+  [terms](https://www.anthropic.com/legal/consumer-terms) and [Usage Policy](https://www.anthropic.com/legal/aup).
+- **The voice** comes from Microsoft Edge's online text-to-speech service, through
+  [edge-tts](https://github.com/rany2/edge-tts), an unofficial client. The answer text is sent to Microsoft.
+- **Speech recognition** uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and OpenAI Whisper
+  models converted by SYSTRAN, all MIT licensed. It runs on your PC.
+- **The mod** needs [NeoForge](https://github.com/neoforged/NeoForge) (LGPL-2.1) and optionally uses
+  [JEI](https://github.com/mezz/JustEnoughItems) (MIT). Neither is bundled.
+- **Not affiliated:** ModDecoder is an unofficial mod. It is not an official Minecraft product and is not approved
+  by or associated with Mojang or Microsoft.
+
+Every Python package's license, with sources, is in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## For developers
 
