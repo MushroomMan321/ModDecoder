@@ -125,7 +125,7 @@ final class HistoryScreen extends Screen {
     }
 
     private void rate(Item it, int value) {
-        ModDecoder.rate(it.id(), value);
+        ModDecoderClient.rate(it.id(), value);
         items.set(items.indexOf(it), new Item(it.id(), it.q(), it.a(), value));
     }
 

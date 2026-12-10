@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+For modpacks and servers: an optional, craftable **Decoder Headset**.
+
+- New item `moddecoder:decoder_headset`: wearable on the head, in the Tools & Utilities creative tab. Recipe
+  (iron ingots, a note block, a comparator) in `data/moddecoder/recipe/decoder_headset.json`, unlocked in the
+  recipe book when you pick up a note block.
+- New server config `moddecoder-server.toml`: `requireHeadset` (default `false`) and `headsetSlot` (`"any"` or
+  `"head"`). With `requireHeadset = true`, push-to-talk, typed questions and `/moddecoder ask` show "You need a
+  Decoder Headset" instead of asking. Checklists, inventory tracking and the answer box keep working.
+- The server tells clients its rules with an optional `moddecoder:rules` payload, on login and when the config
+  changes. On servers without ModDecoder nothing is required, as before.
+- The mod now loads on both sides (the headset, its recipe and the config live on the server). The keys, HUD and
+  app link are still client only.
+- The app shows the server's headset rules in the tools endpoint's `/status` and `/state`.
+
 ## 0.1.0 (unreleased)
 
 First version. Minecraft 26.1.2, NeoForge 26.1.2.126 or newer, client only. JEI optional.

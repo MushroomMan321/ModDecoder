@@ -12,6 +12,13 @@ ModDecoder, see the [README](../README.md).
   without JEI. Keep JEI classes out of everything else.
 - Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
   `mod/run/client` and joins that server directly. Both folders are gitignored.
+- Compatibility runs without the mod: `gradlew runServerPlain` (`mod/run/server-plain`) and `gradlew
+  runClientPlain` (`mod/run/client-plain`) start the same game with ModDecoder not loaded (`loadedMods = []`;
+  JEI still is).
+- Two entry points: `ModDecoder` (common: the headset item, the server config, the `moddecoder:rules` payload)
+  and `ModDecoderClient` (`dist = CLIENT`: keys, HUD, screens, the app link, the payload's client handler). Keep
+  client classes out of the common ones; `javap -v` on the common classes should show no `net/minecraft/client`.
+- The headset textures are drawn by `mod/tools/make_headset_textures.py` and the logo by `mod/tools/make_logo.py`.
 
 ## Testing without the game or a mic
 
@@ -27,6 +34,7 @@ ModDecoder, see the [README](../README.md).
 | `python tools/test_step3.py` | Offline checks for cancelling, progress, the time limit (a slow fake backend), pin and dismiss, history, ratings and typed questions. It runs the real `assist.py` with WAV input and a fake mod. |
 | `python tools/test_step2.py` | Runs the offline checks of the mod link (state, inventory pushes, tag counts, recipes through `recipes.py`, fallbacks) against a fake mod on spare ports. |
 | `python tools/rcon.py --password-file <server.properties> "give Dev minecraft:cobblestone 3"` | Sends server commands to a dev server that has RCON on 127.0.0.1, for setting up test worlds. The password is read from the file, never passed on the command line. |
+| `python tools/e2e_headset.py --out ../test-output/headset --wav <q.wav>` | The headset's in-game run: starts its own dev server, client and app (fake backend, ports 18871/18872, servers 25601/25602), then checks asking with and without the headset under each rule, the recipe in JEI, and joining with the mod on only one side. Idle-guarded like `e2e_drive.py`; it stops only the processes it started. |
 | `python tools/idle.py --min 600` | Checks that nobody has used the PC for 10 minutes. `e2e_drive.py --idle-guard 600` checks this before every key it sends, and `--post-keys --printwindow` drive a game window that can't be brought to the front. |
 | `python assist.py --ws-test` | Starts only the app's real WebSocket server, with no mic, Claude or overlay POST. A push-to-talk press from the mod (or `fake_mod.py`) shows listening, thinking and a canned answer. |
 
@@ -58,12 +66,17 @@ against a fake mod.
 | mod → app | `{"type":"hello","mc":"26.1.2","mods":[...],"recipes":"JEI"\|null}` on connect; `{"type":"caps","recipes":...}` when that changes |
 | mod → app | `{"type":"ptt","down":true\|false}`, with a `{"type":"state","reason":"ptt",...}` sent just before each press |
 | mod → app | `{"type":"inv","items":{"minecraft:cobblestone":3},"tags":{"#c:ingots/iron":1}}` on change |
+| mod → app | `{"type":"rules","server_has_mod":b,"required":b,"slot":"any"\|"head","has_headset":b}` when the server's headset rules or the player's headset change. The mod blocks questions itself; the app shows this in the tools endpoint's `/status` and `/state`. |
 | app → mod | `{"type":"assist","state":"listening"\|"thinking"\|"answer"\|"hide","q":"...","a":"..."}` |
 | app → mod | `{"type":"checklist","data":{...}}` (changes only, plus the current one on connect; drawn as the checklist panel) |
 | app → mod → app | `{"type":"state_req","id":n}` → `{"type":"state","id":n,...}` |
 | app → mod → app | `{"type":"recipes_req","id":n,"item":"minecraft:piston"}` → `{"type":"recipes","id":n,"recipes":[{"type","category","machines","inputs":[{"ref","count"}],"makes","also"}]}` |
 | app → mod → app | `{"type":"recipes_req","id":n,"find":"piston"}` → `{"type":"recipes","id":n,"items":[{"id","name"}]}` |
 | app → mod → app | `{"type":"tag_count","id":n,"tag":"#c:ingots/iron"}` → `{"type":"tag_count","id":n,"count":k}` |
+
+Server → client (Minecraft networking, not the app): `moddecoder:rules` (`requireHeadset`, `headsetSlot`), an
+optional play payload sent on login and when `moddecoder-server.toml` reloads. Optional means either side may lack
+it; a client that never gets it requires nothing.
 
 When a mod connects, the app sends it the latest `assist` state if that state is still current (not a hidden
 box or an old answer), along with the latest checklist. If a mod disconnects while the key is held, the app

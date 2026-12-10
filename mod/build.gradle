@@ -49,12 +49,13 @@ neoForge {
 
     // Default run configurations.
     // These can be tweaked, removed, or duplicated as needed.
-    // Dev run configs (gradlew runClient / runServer). The server one is there to check that the mod
-    // loads without crashing on a dedicated server, where it does nothing.
+    // Dev run configs (gradlew runClient / runServer). The mod runs on both sides: the server half is the headset
+    // item, its recipe, the server config and the rules payload.
     runs {
         client {
             client()
             gameDirectory = project.file('run/client')
+            jvmArgument '-Xmx3G' // dev runs leave room for a game that's already open
             // gradlew runClient -PquickPlay=localhost:25565 joins that server straight away
             if (project.hasProperty('quickPlay')) {
                 programArguments.addAll '--quickPlayMultiplayer', project.property('quickPlay').toString()
@@ -64,6 +65,25 @@ neoForge {
             server()
             gameDirectory = project.file('run/server')
             programArgument '--nogui'
+            jvmArgument '-Xmx1G'
+        }
+        // Compatibility checks: the same game without ModDecoder loaded (JEI still is, in dev).
+        // gradlew runServerPlain: a server without the mod; gradlew runClientPlain: a client without it.
+        serverPlain {
+            server()
+            gameDirectory = project.file('run/server-plain')
+            programArgument '--nogui'
+            jvmArgument '-Xmx1G'
+            loadedMods = []
+        }
+        clientPlain {
+            client()
+            gameDirectory = project.file('run/client-plain')
+            jvmArgument '-Xmx3G'
+            if (project.hasProperty('quickPlay')) {
+                programArguments.addAll '--quickPlayMultiplayer', project.property('quickPlay').toString()
+            }
+            loadedMods = []
         }
         configureEach {
             logLevel = org.slf4j.event.Level.INFO

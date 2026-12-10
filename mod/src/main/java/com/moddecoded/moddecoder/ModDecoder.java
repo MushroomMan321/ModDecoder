@@ -1,271 +1,113 @@
 package com.moddecoded.moddecoder;
 
-import com.google.gson.JsonObject;
-import com.mojang.blaze3d.platform.InputConstants;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.logging.LogUtils;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
-import java.util.function.Supplier;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
-import net.minecraft.commands.Commands;
-import net.minecraft.network.chat.Component;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.resources.Identifier;
-import net.neoforged.api.distmarker.Dist;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.item.CreativeModeTabs;
+import net.minecraft.world.item.equipment.EquipmentAsset;
+import net.minecraft.world.item.equipment.EquipmentAssets;
+import net.minecraft.world.item.equipment.Equippable;
+import net.minecraft.sounds.SoundEvents;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.event.config.ModConfigEvent;
-import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
-import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
-import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
-import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
-import net.neoforged.neoforge.client.event.ScreenEvent;
-import net.neoforged.neoforge.client.gui.ConfigurationScreen;
-import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
-import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
-import net.neoforged.neoforge.client.settings.KeyConflictContext;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+import net.neoforged.neoforge.registries.DeferredItem;
+import net.neoforged.neoforge.registries.DeferredRegister;
+import net.neoforged.neoforge.server.ServerLifecycleHooks;
 import org.slf4j.Logger;
 
 /**
- * ModDecoder: the in-game half of the ModDecoder voice co-pilot.
+ * ModDecoder, the common half: loaded on both sides, including dedicated servers.
  *
- * <p>Client only ({@code dist = Dist.CLIENT}): on a dedicated server this class is never loaded, so the mod does
- * nothing there. It registers no network payloads, so servers don't need it either.
+ * <p>Registers the optional Decoder Headset, the server config ({@code config/moddecoder-server.toml}; a copy in a
+ * world's {@code serverconfig/} folder overrides it for that world) and the {@code moddecoder:rules} payload that tells clients whether this server requires the headset. Everything
+ * else (keys, HUD, the app link) is client only, in {@link ModDecoderClient}.
  */
-@Mod(value = ModDecoder.MODID, dist = Dist.CLIENT)
+@Mod(ModDecoder.MODID)
 public final class ModDecoder {
     public static final String MODID = "moddecoder";
     public static final Logger LOGGER = LogUtils.getLogger();
 
-    static final KeyMapping.Category CATEGORY =
-            new KeyMapping.Category(Identifier.fromNamespaceAndPath(MODID, "main"));
+    private static final DeferredRegister.Items ITEMS = DeferredRegister.createItems(MODID);
 
-    // made in the register event; IN_GAME: only active while no screen (chat, menus) is open
-    private static KeyMapping pushToTalk;
-    private static KeyMapping dismiss;
-    private static KeyMapping pin;
-    private static KeyMapping history;
-    private static KeyMapping askKey;
-    private static KeyMapping thumbsUp;
-    private static KeyMapping thumbsDown;
-    private static KeyMapping toggleChecklist;
+    /** What the worn headset looks like: assets/moddecoder/equipment/decoder_headset.json. */
+    public static final ResourceKey<EquipmentAsset> HEADSET_ASSET = ResourceKey.create(
+            EquipmentAssets.ROOT_ID, Identifier.fromNamespaceAndPath(MODID, "decoder_headset"));
 
-    private static boolean pttDown;
-    private static String worldKey;
-    private static Supplier<Screen> openNextTick;
-    private static ModContainer container;
+    public static final DeferredItem<DecoderHeadsetItem> DECODER_HEADSET = ITEMS.registerItem("decoder_headset",
+            DecoderHeadsetItem::new, p -> p.stacksTo(1).component(
+                    DataComponents.EQUIPPABLE,
+                    Equippable.builder(EquipmentSlot.HEAD)
+                            .setEquipSound(SoundEvents.ARMOR_EQUIP_GENERIC)
+                            .setAsset(HEADSET_ASSET)
+                            .setDamageOnHurt(false)
+                            .build()));
 
     public ModDecoder(IEventBus modBus, ModContainer container) {
-        ModDecoder.container = container;
-        container.registerConfig(ModConfig.Type.CLIENT, ModDecoderConfig.SPEC);
-        container.registerExtensionPoint(IConfigScreenFactory.class, ConfigurationScreen::new);
-
-        modBus.addListener(ModDecoder::onRegisterKeys);
-        modBus.addListener(ModDecoder::onRegisterLayers);
-        modBus.addListener(ModDecoder::onClientSetup);
+        ITEMS.register(modBus);
+        container.registerConfig(ModConfig.Type.SERVER, HeadsetRules.SPEC);
+        modBus.addListener(ModDecoder::onRegisterPayloads);
+        modBus.addListener(ModDecoder::onCreativeTabs);
+        modBus.addListener(ModDecoder::onConfigLoad);
         modBus.addListener(ModDecoder::onConfigReload);
-        NeoForge.EVENT_BUS.addListener(ModDecoder::onClientTick);
-        NeoForge.EVENT_BUS.addListener(ModDecoder::onRegisterCommands);
-        NeoForge.EVENT_BUS.addListener(ModDecoder::onScreenRender);
-        NeoForge.EVENT_BUS.addListener(ModDecoder::onScreenClick);
+        NeoForge.EVENT_BUS.addListener(ModDecoder::onLogin);
     }
 
-    private static KeyMapping key(String name, int defaultKey) {
-        return new KeyMapping("key.moddecoder." + name, KeyConflictContext.IN_GAME, InputConstants.Type.KEYSYM,
-                defaultKey, CATEGORY);
+    private static void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
+        // optional: clients or servers without ModDecoder can still connect; the client handler is registered in
+        // ModDecoderClient (RegisterClientPayloadHandlersEvent), so this class stays free of client code
+        event.registrar("1").optional().playToClient(RulesPayload.TYPE, RulesPayload.CODEC);
     }
 
-    private static void onRegisterKeys(RegisterKeyMappingsEvent event) {
-        int none = InputConstants.UNKNOWN.getValue();
-        pushToTalk = key("push_to_talk", InputConstants.KEY_HOME);
-        dismiss = key("dismiss", none);
-        pin = key("pin", none);
-        history = key("history", none);
-        askKey = key("ask", none);
-        thumbsUp = key("thumbs_up", none);
-        thumbsDown = key("thumbs_down", none);
-        toggleChecklist = key("toggle_checklist", none);
-        event.registerCategory(CATEGORY);
-        for (KeyMapping k : List.of(pushToTalk, dismiss, pin, history, askKey, thumbsUp, thumbsDown, toggleChecklist)) {
-            event.register(k);
+    private static void onCreativeTabs(BuildCreativeModeTabContentsEvent event) {
+        if (event.getTabKey() == CreativeModeTabs.TOOLS_AND_UTILITIES) {
+            event.accept(DECODER_HEADSET.get());
         }
     }
 
-    private static void onRegisterLayers(RegisterGuiLayersEvent event) {
-        event.registerAbove(VanillaGuiLayers.CHAT, Identifier.fromNamespaceAndPath(MODID, "hud"), Hud::render);
+    private static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            sendRules(player);
+        }
     }
 
-    private static void onClientSetup(FMLClientSetupEvent event) {
-        AppLink.INSTANCE.start();
+    private static void onConfigLoad(ModConfigEvent.Loading event) {
+        if (event.getConfig().getSpec() == HeadsetRules.SPEC) {
+            LOGGER.info("ModDecoder: server rules: requireHeadset={}, headsetSlot={} (from {})",
+                    HeadsetRules.REQUIRE_HEADSET.get(), HeadsetRules.configuredSlot().id(),
+                    event.getConfig().getFullPath());
+        }
     }
 
     private static void onConfigReload(ModConfigEvent.Reloading event) {
-        if (event.getConfig().getSpec() == ModDecoderConfig.SPEC) {
-            if (!Objects.equals(AppLink.INSTANCE.connectedUrl(), ModDecoderConfig.appUrl())) {
-                AppLink.INSTANCE.reconnect(); // the app URL changed
-            }
-            AppLink.INSTANCE.sendPrefs();
-        }
-    }
-
-    private static void onRegisterCommands(RegisterClientCommandsEvent event) {
-        event.getDispatcher().register(Commands.literal("moddecoder")
-                .then(Commands.literal("ask").then(Commands.argument("question", StringArgumentType.greedyString())
-                        .executes(c -> {
-                            ask(StringArgumentType.getString(c, "question"));
-                            return 1;
-                        })))
-                .then(Commands.literal("history").executes(c -> {
-                    openNextTick = () -> new HistoryScreen(false);
-                    return 1;
-                }))
-                .then(Commands.literal("notes").executes(c -> {
-                    openNextTick = () -> new HistoryScreen(true);
-                    return 1;
-                }))
-                .then(Commands.literal("config").executes(c -> {
-                    openNextTick = () -> new ConfigurationScreen(container, null);
-                    return 1;
-                })));
-    }
-
-    /** A typed question (the ask box or /moddecoder ask). */
-    static void ask(String text) {
-        if (!AppLink.INSTANCE.isConnected()) {
-            AnswerBox.showNotConnectedHint();
+        if (event.getConfig().getSpec() != HeadsetRules.SPEC) {
             return;
         }
-        AppLink.INSTANCE.sendSimple("ask", "text", text);
-        AnswerBox.update("thinking", text, "", null, null);
-    }
-
-    static void rate(String qid, int value) {
-        if (!AppLink.INSTANCE.isConnected()) {
-            AnswerBox.showNotConnectedHint();
-            return;
-        }
-        JsonObject o = new JsonObject();
-        o.addProperty("type", "rate");
-        if (qid != null) {
-            o.addProperty("qid", qid);
-        }
-        o.addProperty("value", value);
-        o.addProperty("source", "key");
-        AppLink.INSTANCE.send(o);
-        AnswerBox.showHint(value > 0 ? "ModDecoder: rated good" : "ModDecoder: rated wrong", 0xFF8FB8D8);
-    }
-
-    private static void onClientTick(ClientTickEvent.Post event) {
-        Minecraft mc = Minecraft.getInstance();
-        if (openNextTick != null) { // after a command: the chat screen has closed by now
-            Supplier<Screen> s = openNextTick;
-            openNextTick = null;
-            mc.setScreen(s.get());
-        }
-        String key = WorldKey.key(mc);
-        if (!Objects.equals(key, worldKey)) { // joined / left / switched worlds
-            worldKey = key;
-            NotesStore.load(key);
-            if (key == null) {
-                AnswerBox.hide();
-            }
-            AppLink.INSTANCE.sendWorld(mc);
-        }
-        InventoryWatcher.tick(mc);
-        if (pushToTalk == null) {
-            return;
-        }
-        while (dismiss.consumeClick()) {
-            AnswerBox.hide();
-            AppLink.INSTANCE.sendSimple("dismiss", null, null);
-        }
-        while (pin.consumeClick()) {
-            pinCurrent();
-        }
-        while (history.consumeClick()) {
-            mc.setScreen(new HistoryScreen(false));
-        }
-        while (askKey.consumeClick()) {
-            mc.setScreen(new AskScreen());
-        }
-        while (thumbsUp.consumeClick()) {
-            rateCurrent(1);
-        }
-        while (thumbsDown.consumeClick()) {
-            rateCurrent(-1);
-        }
-        while (toggleChecklist.consumeClick()) {
-            ChecklistPanel.toggleCollapsed();
-        }
-        boolean down = mc.screen == null && pushToTalk.isDown();
-        if (down == pttDown) {
-            return;
-        }
-        pttDown = down;
-        if (AppLink.INSTANCE.isConnected()) {
-            if (down && ModDecoderConfig.get(ModDecoderConfig.SEND_WORLD_STATE)) {
-                JsonObject state = StateSnapshot.build(mc); // what they're looking at, at the moment they ask
-                state.addProperty("reason", "ptt");
-                AppLink.INSTANCE.send(state);
-            }
-            AppLink.INSTANCE.sendPtt(down);
-        } else if (down) {
-            AnswerBox.showNotConnectedHint();
+        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+        if (server != null) {
+            server.execute(() -> {
+                LOGGER.info("ModDecoder: server config reloaded: requireHeadset={}, headsetSlot={}",
+                        HeadsetRules.REQUIRE_HEADSET.get(), HeadsetRules.configuredSlot().id());
+                server.getPlayerList().getPlayers().forEach(ModDecoder::sendRules);
+            });
         }
     }
 
-    private static void pinCurrent() {
-        AnswerBox.State a = AnswerBox.lastAnswer();
-        if (a == null) {
-            AnswerBox.showHint("ModDecoder: no answer to pin yet", 0xFFB8B8B8);
-            return;
-        }
-        if (AppLink.INSTANCE.isConnected()) { // the app pins it and sends Claude's two-line version
-            JsonObject o = new JsonObject();
-            o.addProperty("type", "pin");
-            if (a.qid() != null) {
-                o.addProperty("qid", a.qid());
-            }
-            o.addProperty("q", a.q());
-            o.addProperty("a", a.a());
-            AppLink.INSTANCE.send(o);
-        } else {
-            NotesStore.add(a.qid() != null ? a.qid() : "local-" + System.currentTimeMillis(), a.q(), a.a());
-        }
-        AnswerBox.hide();
-    }
-
-    private static void rateCurrent(int value) {
-        AnswerBox.State a = AnswerBox.lastAnswer();
-        rate(a != null ? a.qid() : null, value);
-    }
-
-    /** Over container screens (the mouse is free): the checklist on top, clickable; on our config screens: status. */
-    private static void onScreenRender(ScreenEvent.Render.Post event) {
-        Screen screen = event.getScreen();
-        if (screen instanceof AbstractContainerScreen<?>) {
-            ChecklistPanel.render(event.getGuiGraphics(), Minecraft.getInstance().font, new ArrayList<>());
-        } else if (screen.getClass().getName().startsWith(ConfigurationScreen.class.getName())
-                && screen.getTitle().getString().contains("ModDecoder")) {
-            boolean up = AppLink.INSTANCE.isConnected();
-            String text = (up ? "App: connected to " : "App: not connected, trying ") + ModDecoderConfig.appUrl();
-            event.getGuiGraphics().text(Minecraft.getInstance().font, Component.literal(text), 6, 6,
-                    up ? 0xFF7FBF7F : 0xFFFF9A6A, true); // top left: clear of the title and the buttons
-        }
-    }
-
-    private static void onScreenClick(ScreenEvent.MouseButtonPressed.Pre event) {
-        if (event.getScreen() instanceof AbstractContainerScreen<?>
-                && ChecklistPanel.click(event.getMouseButtonEvent().x(), event.getMouseButtonEvent().y())) {
-            event.setCanceled(true);
+    static void sendRules(ServerPlayer player) {
+        RulesPayload payload = RulesPayload.current();
+        if (player.connection.hasChannel(payload)) { // a client without ModDecoder doesn't know the payload
+            PacketDistributor.sendToPlayer(player, payload);
         }
     }
 }

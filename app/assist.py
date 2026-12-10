@@ -206,8 +206,8 @@ class ModLink:
     mod answers with the same id: {"type": "state_req"}, {"type": "recipes_req", "item"|"find": ...},
     {"type": "tag_count", "tag": "#..."}.
     From the mod: hello (Minecraft version, mod names, recipe source), its push-to-talk key ({"type": "ptt"}), a
-    "state" snapshot just before every key press, and "inv" pushes ({"items": {id: n}, "tags": {"#tag": n}}) when
-    the inventory changes.
+    "state" snapshot just before every key press, "inv" pushes ({"items": {id: n}, "tags": {"#tag": n}}) when
+    the inventory changes, and "rules" (does the server require the Decoder Headset, and does the player have it).
     Runs its own asyncio loop in a daemon thread; send() and request() are safe from any thread.
     """
 
@@ -226,6 +226,8 @@ class ModLink:
         self.inv_event = threading.Event()         # set on every inventory push (the checklist wakes up)
         self.world = None       # {"key": "server:host:port" | "local:World name", "name": ...} from the mod
         self.prefs = {}         # the mod's settings that concern the app: {"screenshot": bool, "world_state": bool}
+        self.rules = {}         # the server's headset rules as the mod sees them: {"server_has_mod", "required",
+        #                         "slot": "any"|"head", "has_headset"}; the mod itself blocks questions without one
         self.pending = {}       # request id -> [Event, reply]
         self.next_id = 0
         self.lock = threading.Lock()
@@ -278,7 +280,7 @@ class ModLink:
                 if self.primary is ws:
                     self.primary = None
                     self.inv, self.inv_tags, self.state, self.recipes = None, {}, None, None
-                    self.world, self.prefs = None, {}
+                    self.world, self.prefs, self.rules = None, {}, {}
             log("mod link: client disconnected")
 
     def _on_message(self, ws, msg):
@@ -301,6 +303,12 @@ class ModLink:
         elif kind == "prefs":
             self.prefs = {k: v for k, v in msg.items() if k != "type"}
             log(f"mod link: prefs {self.prefs}")
+        elif kind == "rules":
+            self.rules = {k: v for k, v in msg.items() if k != "type"}
+            r = self.rules
+            log("mod link: server rules: " + ("headset required" + (" (worn)" if r.get("slot") == "head" else "")
+                                              + (", player has one" if r.get("has_headset") else ", player has none")
+                                              if r.get("required") else "no headset needed"))
         elif kind in ("ask", "dismiss", "pin", "rate", "history_req", "history_delete"):
             def reply(m, ws=ws):
                 self.send_to(ws, m)
@@ -402,7 +410,7 @@ def start_tools(port):
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/status":
                 return self._json(200, {"mod": MODS.connected(), "recipes": MODS.recipes,
-                                        "mc": (MODS.hello or {}).get("mc")})
+                                        "mc": (MODS.hello or {}).get("mc"), "rules": MODS.rules})
             if not MODS.connected():
                 return self._json(503, {"error": "no mod connected"})
             t = time.time()
@@ -412,6 +420,8 @@ def start_tools(port):
                 reply = MODS.request({"type": "recipes_req", "find": q["q"]}, 10)
             elif u.path == "/state":
                 reply = MODS.request({"type": "state_req"}, 3)
+                if reply is not None:
+                    reply = {**reply, "rules": MODS.rules}
             else:
                 return self._json(404, {"error": "unknown path"})
             what = q.get("item") or q.get("q") or ""

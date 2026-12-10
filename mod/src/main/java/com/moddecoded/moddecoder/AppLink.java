@@ -187,6 +187,7 @@ final class AppLink {
             sendChain = CompletableFuture.completedFuture(null);
         }
         ModDecoder.LOGGER.info("ModDecoder: connected to the app at {}", ModDecoderConfig.appUrl());
+        ModDecoderClient.resendRules(); // the app restarted: tell it the headset rules again
         Minecraft.getInstance().execute(() -> {
             JsonObject h = hello();
             h.add("world", WorldKey.json(Minecraft.getInstance())); // on the client thread: reads the level

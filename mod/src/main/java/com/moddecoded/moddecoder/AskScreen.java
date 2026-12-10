@@ -34,7 +34,7 @@ final class AskScreen extends Screen {
         String text = box.getValue().strip();
         onClose();
         if (!text.isEmpty()) {
-            ModDecoder.ask(text);
+            ModDecoderClient.ask(text);
         }
     }
 

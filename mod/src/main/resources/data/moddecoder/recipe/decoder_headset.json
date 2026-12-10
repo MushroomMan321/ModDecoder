@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "key": {
+    "I": "#c:ingots/iron",
+    "N": "minecraft:note_block",
+    "C": "minecraft:comparator"
+  },
+  "pattern": [
+    " I ",
+    "INI",
+    "ICI"
+  ],
+  "result": {
+    "id": "moddecoder:decoder_headset"
+  }
+}

@@ -26,5 +26,18 @@
   "moddecoder.configuration.checklistCorner": "Checklist corner",
   "moddecoder.configuration.checklistCollapsed": "Checklist collapsed to one line",
   "moddecoder.configuration.sendScreenshot": "Send a screenshot with each question",
-  "moddecoder.configuration.sendWorldState": "Send world state (looked-at block, inventory, nearby blocks)"
+  "moddecoder.configuration.sendWorldState": "Send world state (looked-at block, inventory, nearby blocks)",
+  "item.moddecoder.decoder_headset": "Decoder Headset",
+  "item.moddecoder.decoder_headset.tooltip": "Lets you ask the ModDecoder co-pilot questions out loud.",
+  "item.moddecoder.decoder_headset.not_required": "Not required here: ModDecoder works without it.",
+  "item.moddecoder.decoder_headset.required": "This server requires it: keep it in your inventory.",
+  "item.moddecoder.decoder_headset.required_worn": "This server requires it: wear it on your head.",
+  "moddecoder.hint.need_headset": "You need a Decoder Headset",
+  "moddecoder.hint.wear_headset": "You need to wear a Decoder Headset",
+  "moddecoder.configuration.section.moddecoder.server.toml": "Server Settings (this world)",
+  "moddecoder.configuration.section.moddecoder.server.toml.title": "ModDecoder Server Settings",
+  "moddecoder.configuration.requireHeadset": "Require a Decoder Headset",
+  "moddecoder.configuration.requireHeadset.tooltip": "Players need a Decoder Headset to ask the co-pilot questions.",
+  "moddecoder.configuration.headsetSlot": "Where the headset must be",
+  "moddecoder.configuration.headsetSlot.tooltip": "ANY: anywhere in the inventory, worn included. HEAD: worn on the head."
 }

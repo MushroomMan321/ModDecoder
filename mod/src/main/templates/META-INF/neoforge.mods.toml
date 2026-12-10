@@ -11,7 +11,8 @@ logoFile="logo.png"
 description='''
 A voice co-pilot for modded Minecraft. Hold a key, ask out loud, and hear the answer.
 This is the in-game half: push-to-talk key, answer box, notes and build checklist, plus the game state and JEI
-recipes for the ModDecoder app running on your PC. Client only; servers don't need it.
+recipes for the ModDecoder app running on your PC. For modpacks: an optional craftable Decoder Headset that a
+server can require. Servers don't need the mod unless they want the headset.
 '''
 
 [[dependencies.${mod_id}]]
@@ -19,11 +20,11 @@ recipes for the ModDecoder app running on your PC. Client only; servers don't ne
     type="required"
     versionRange="[${neo_version},)"
     ordering="NONE"
-    side="CLIENT"
+    side="BOTH"
 
 [[dependencies.${mod_id}]]
     modId="minecraft"
     type="required"
     versionRange="${minecraft_version_range}"
     ordering="NONE"
-    side="CLIENT"
+    side="BOTH"

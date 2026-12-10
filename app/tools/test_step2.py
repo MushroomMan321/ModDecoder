@@ -18,7 +18,9 @@ from pathlib import Path
 
 APP = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="moddecoder-test-"))
-WS_PORT, TOOLS_PORT = 18771, 18772
+# MODDECODER_TEST_PORT_OFFSET moves every test port, so test runs in two worktrees at once don't collide
+_OFF = int(os.environ.get("MODDECODER_TEST_PORT_OFFSET", "0"))
+WS_PORT, TOOLS_PORT = 18771 + _OFF, 18772 + _OFF
 (TMP / "settings.json").write_text(json.dumps({
     "hotkeys": [], "overlay": "", "world_ssh": "", "mod_ws": f"127.0.0.1:{WS_PORT}", "tools_port": TOOLS_PORT,
     "checklist_speak": False, "checklist_poll": 30}), encoding="utf-8")
@@ -108,6 +110,17 @@ def main():
     lag = time.time() - t_push
     check("both steps tick off from one inventory push (item + tag), not the 30 s poll",
           all(it["done"] for it in assist.CHECK.items) and lag < 1.5, f"{lag * 1000:.0f} ms after the push")
+
+    # 4b. the server's headset rules (mod -> app), shown in /status and /state
+    on_mod(mod.send({"type": "rules", "server_has_mod": True, "required": True, "slot": "head",
+                     "has_headset": False}))
+    time.sleep(0.2)
+    import urllib.request
+    status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{TOOLS_PORT}/status", timeout=5).read())
+    state = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{TOOLS_PORT}/state", timeout=5).read())
+    check("headset rules reach the app and show in /status and /state",
+          status.get("rules", {}).get("required") is True and state.get("rules", {}).get("slot") == "head",
+          f"status rules={status.get('rules')}")
 
     # 5. recipes.py through the tools endpoint (what the Claude session runs)
     out = recipes_py("show", "minecraft:piston")

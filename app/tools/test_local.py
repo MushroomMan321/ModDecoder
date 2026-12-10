@@ -13,6 +13,7 @@ Run C (local_vision false, time_limit 4): no screenshot and the prompt says why;
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,9 @@ APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP / "tools"))
 from test_step3 import Mod, check, results  # noqa: E402
 
-FAKE_PORT, WS_PORT, TOOLS_PORT = 18790, 18781, 18782
+# MODDECODER_TEST_PORT_OFFSET moves every test port, so test runs in two worktrees at once don't collide
+_OFF = int(os.environ.get("MODDECODER_TEST_PORT_OFFSET", "0"))
+FAKE_PORT, WS_PORT, TOOLS_PORT = 18790 + _OFF, 18781 + _OFF, 18782 + _OFF
 
 
 def fake_server(*flags):

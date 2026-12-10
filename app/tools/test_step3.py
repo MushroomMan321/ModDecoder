@@ -12,6 +12,7 @@ the time limit (a second run with time_limit 5 and a 20 s fake answer).
 import argparse
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,9 @@ from pathlib import Path
 from websockets.asyncio.client import connect
 
 APP = Path(__file__).resolve().parent.parent
+# MODDECODER_TEST_PORT_OFFSET moves every test port, so test runs in two worktrees at once don't collide
+WS_PORT = 18781 + int(os.environ.get("MODDECODER_TEST_PORT_OFFSET", "0"))
+TOOLS_PORT = WS_PORT + 1
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(APP / "tools"))
 from fake_mod import STATE, FakeMod  # noqa: E402
@@ -268,19 +272,20 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="moddecoder-step3-"))
     part1(tmp)
     w = {int(p.name[1]): p for p in Path(a.wavs).glob("w[1-7]-*.wav")}
-    base = {"hotkeys": [], "overlay": "", "world_ssh": "", "mod_ws": "127.0.0.1:18781", "tools_port": 18782,
+    base = {"hotkeys": [], "overlay": "", "world_ssh": "", "mod_ws": f"127.0.0.1:{WS_PORT}",
+            "tools_port": TOOLS_PORT,
             "backend": "fake", "fake_delay": 4, "fake_tool": "Bash", "live_transcript": False,
             "checklist_speak": False, "time_limit": 30, "checklist_poll": 30}
     # one clip per press, in order (the tap uses one too)
     app = App(tmp, "run", base, [w[1], w[2], w[3], w[4], w[6], w[5], w[6], w[7]])
     try:
-        mod = Mod("ws://127.0.0.1:18781")
+        mod = Mod(f"ws://127.0.0.1:{WS_PORT}")
         asyncio.run(mod.connect_and(lambda m: scenario(m, app)))
     finally:
         app.stop()
     app2 = App(tmp, "timeout", {**base, "time_limit": 5, "fake_delay": 20}, [w[1]])
     try:
-        mod = Mod("ws://127.0.0.1:18781")
+        mod = Mod(f"ws://127.0.0.1:{WS_PORT}")
         asyncio.run(mod.connect_and(lambda m: scenario_timeout(m, app2)))
     finally:
         app2.stop()
