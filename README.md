@@ -17,8 +17,8 @@ ModDecoder has two parts that run on your PC:
   Claude (or a model running on your own PC), and reads the answer aloud. The mod talks to it over a local connection (`127.0.0.1`, nothing is opened
   to the internet or your network).
 
-**Status:** early and private. Tested in a NeoForge dev client with JEI. Not yet tested with a real microphone
-or inside a full modpack. See the [roadmap](#roadmap).
+**Status:** early and private. Tested in NeoForge dev clients and servers (JEI, REI, RRV, no viewer), and with a real
+microphone in FTB Evolution 2 (467 mods). See the [roadmap](#roadmap).
 
 ## Features
 
