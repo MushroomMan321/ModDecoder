@@ -53,12 +53,20 @@ public final class RecipesPayloads {
         }
     }
 
+    /** Last lookup time per player: each lookup scans every recipe on the server thread, so a client can't spam it. */
+    private static final java.util.Map<java.util.UUID, Long> LAST = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long MIN_GAP_MS = 100;
+
     /** Server side, on the server thread. */
     static void onRequest(Request req, IPayloadContext context) {
         JsonObject o = new JsonObject();
         Identifier id = Identifier.tryParse(req.item());
         Item item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
-        if (item == null || item == Items.AIR || !(context.player() instanceof ServerPlayer player)) {
+        long now = System.currentTimeMillis();
+        Long last = context.player() == null ? null : LAST.put(context.player().getUUID(), now);
+        if (last != null && now - last < MIN_GAP_MS) {
+            o.addProperty("error", "too many recipe lookups, try again");
+        } else if (item == null || item == Items.AIR || !(context.player() instanceof ServerPlayer player)) {
             o.addProperty("error", "unknown item id");
         } else {
             try {
