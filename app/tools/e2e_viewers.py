@@ -99,7 +99,7 @@ class Proc:
 
 def gradle(name, task, out, *extra, run_name=None):
     env = {**os.environ, "JAVA_HOME": JAVA_HOME}
-    return Proc(name, ["cmd", "/c", "gradlew.bat", task, "--console=plain", *extra], MOD, out / f"{name}.log", env,
+    return Proc(name, ["cmd", "/c", str(MOD / "gradlew.bat"), task, "--console=plain", *extra], MOD, out / f"{name}.log", env,
                 run_name)
 
 
