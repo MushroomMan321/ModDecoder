@@ -264,7 +264,12 @@ final class AppLink {
                 }
                 return state;
             });
-            case "recipes_req" -> onClient(mc -> RecipeService.answer(req));
+            case "recipes_req" -> Minecraft.getInstance().execute(() -> RecipeService.answer(req)
+                    .whenComplete((reply, e) -> {
+                        if (reply != null) {
+                            INSTANCE.send(reply);
+                        }
+                    }));
             case "tag_count" -> onClient(mc -> InventoryWatcher.answerTagCount(mc, req));
             default -> { } // newer app: ignore what we don't know
         }

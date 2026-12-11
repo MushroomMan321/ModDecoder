@@ -31,6 +31,7 @@ import net.neoforged.neoforge.client.gui.ConfigurationScreen;
 import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.client.network.event.RegisterClientPayloadHandlersEvent;
+import net.neoforged.neoforge.network.registration.HandlerThread;
 import net.neoforged.neoforge.client.settings.KeyConflictContext;
 import net.neoforged.neoforge.common.NeoForge;
 
@@ -84,6 +85,9 @@ public final class ModDecoderClient {
     // ---- the server's headset rules (see HeadsetRules)
 
     private static void onRegisterPayloadHandlers(RegisterClientPayloadHandlersEvent event) {
+        // the server's recipe answers complete a waiting lookup: no need to wait for the client thread
+        event.register(RecipesPayloads.Reply.TYPE, HandlerThread.NETWORK,
+                (payload, context) -> VanillaRecipeSources.onReply(payload));
         event.register(RulesPayload.TYPE, (payload, context) -> {
             HeadsetRules.Client.set(payload.requireHeadset(), HeadsetRules.Slot.parse(payload.headsetSlot()));
             ModDecoder.LOGGER.info("ModDecoder: server rules: headset {}{}",
@@ -151,6 +155,7 @@ public final class ModDecoderClient {
     }
 
     private static void onClientSetup(FMLClientSetupEvent event) {
+        event.enqueueWork(RecipeService::installViewers);
         AppLink.INSTANCE.start();
     }
 
@@ -230,6 +235,7 @@ public final class ModDecoderClient {
             AppLink.INSTANCE.sendWorld(mc);
         }
         InventoryWatcher.tick(mc);
+        RecipeService.tick();
         syncRules(mc);
         if (pushToTalk == null) {
             return;

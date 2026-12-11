@@ -31,7 +31,27 @@ repositories {
         url = 'https://maven.blamejared.com/'
         content { includeGroup 'mezz.jei'; includeGroup 'net.mezzdev.config' }
     }
+    maven {
+        name = 'shedaniel (REI, Cloth Config, Architectury)'
+        url = 'https://maven.shedaniel.me/'
+        content { includeGroup 'me.shedaniel'; includeGroup 'me.shedaniel.cloth'; includeGroup 'dev.architectury' }
+    }
+    maven {
+        name = 'Architectury'
+        url = 'https://maven.architectury.dev/'
+        content { includeGroup 'dev.architectury' }
+    }
+    maven {
+        name = 'Modrinth (RRV)'
+        url = 'https://api.modrinth.com/maven'
+        content { includeGroup 'maven.modrinth' }
+    }
 }
+
+// Which recipe viewer dev runs load: -Pviewer=jei (default), rei, rrv or none. -Prei, -Prrv and -PnoJei work too.
+def devViewer = project.findProperty('viewer')?.toString()
+        ?: (project.hasProperty('rei') ? 'rei' : project.hasProperty('rrv') ? 'rrv'
+        : project.hasProperty('noJei') ? 'none' : 'jei')
 
 base {
     archivesName = mod_id
@@ -55,6 +75,10 @@ neoForge {
         client {
             client()
             gameDirectory = project.file('run/client')
+            // -PquickPlayWorld=<folder in run/client/saves> opens that single-player world straight away
+            if (project.hasProperty('quickPlayWorld')) {
+                programArguments.addAll '--quickPlaySingleplayer', project.property('quickPlayWorld').toString()
+            }
             jvmArgument '-Xmx3G' // dev runs leave room for a game that's already open
             // gradlew runClient -PquickPlay=localhost:25565 joins that server straight away
             if (project.hasProperty('quickPlay')) {
@@ -113,9 +137,18 @@ dependencies {
     // JEI is optional: compiled against its API only (the jei package is loaded by JEI itself, never by our code).
     compileOnly "mezz.jei:jei-${minecraft_version}-common-api:${jei_version}"
     compileOnly "mezz.jei:jei-${minecraft_version}-neoforge-api:${jei_version}"
-    // Full JEI in dev runs (localRuntime: not published as a dependency). -PnoJei runs without it.
-    if (!project.hasProperty('noJei')) {
+    // REI and RRV, the same way: compiled against, never required. Their classes are only used from the rei and rrv
+    // packages, which are only loaded when ModList says the viewer is there.
+    compileOnly("me.shedaniel:RoughlyEnoughItems-api-neoforge:${rei_version}") { transitive = false }
+    compileOnly("dev.architectury:architectury-neoforge:${architectury_version}") { transitive = false } // REI's API uses its FluidStack
+    compileOnly("maven.modrinth:rrv:${rrv_version}") { transitive = false }
+    // The viewer in dev runs (localRuntime: not published as a dependency), see devViewer above.
+    if (devViewer == 'jei') {
         localRuntime "mezz.jei:jei-${minecraft_version}-neoforge:${jei_version}"
+    } else if (devViewer == 'rei') {
+        localRuntime "me.shedaniel:RoughlyEnoughItems-neoforge:${rei_version}"
+    } else if (devViewer == 'rrv') {
+        localRuntime "maven.modrinth:rrv:${rrv_version}"
     }
 }
 

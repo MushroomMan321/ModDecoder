@@ -8,8 +8,12 @@ ModDecoder, see the [README](../README.md).
 - Minecraft 26.1.2, NeoForge 26.1.2.126 or newer, **Java 25** (set `JAVA_HOME` to a JDK 25 before building).
   Built from the NeoForge MDK (ModDevGradle).
 - `cd mod` then `gradlew build`. The jar is written to `mod/build/libs/moddecoder-<version>.jar`.
-- The JEI plugin lives in its own package (`...moddecoder.jei`) that only JEI loads, so the mod runs the same
-  without JEI. Keep JEI classes out of everything else.
+- Recipe sources: `jei` (JEI's plugin, loaded only by JEI), `rei` and `rrv` (created by `RecipeService` only when
+  `ModList` has `roughlyenoughitems` or `rrv`), and `VanillaRecipes` (the RecipeManager; no viewer). Keep viewer
+  classes inside their package. All of them build the same JSON through `RecipeJson`. Order: JEI, REI, RRV, then
+  the integrated server (single player) or a server with ModDecoder (`moddecoder:recipes_req`/`recipes`).
+- Dev runs load one viewer: `-Pviewer=jei` (default), `rei`, `rrv` or `none` (also `-Prei`, `-Prrv`, `-PnoJei`).
+  `-PquickPlayWorld=<save>` opens a single-player world from `run/client/saves`.
 - Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
   `mod/run/client` and joins that server directly. Both folders are gitignored.
 - Compatibility runs without the mod: `gradlew runServerPlain` (`mod/run/server-plain`) and `gradlew
@@ -35,6 +39,7 @@ ModDecoder, see the [README](../README.md).
 | `python tools/test_step2.py` | Runs the offline checks of the mod link (state, inventory pushes, tag counts, recipes through `recipes.py`, fallbacks) against a fake mod on spare ports. |
 | `python tools/rcon.py --password-file <server.properties> "give Dev minecraft:cobblestone 3"` | Sends server commands to a dev server that has RCON on 127.0.0.1, for setting up test worlds. The password is read from the file, never passed on the command line. |
 | `python tools/e2e_headset.py --out ../test-output/headset --wav <q.wav>` | The headset's in-game run: starts its own dev server, client and app (fake backend, ports 18871/18872, servers 25601/25602), then checks asking with and without the headset under each rule, the recipe in JEI, and joining with the mod on only one side. Idle-guarded like `e2e_drive.py`; it stops only the processes it started. |
+| `python tools/e2e_viewers.py --out ../test-output/viewers` | The recipe sources in game: a dev client with REI, with RRV and with no viewer (single player, a dev server with ModDecoder, one without), the app in `--ws-test` mode on 18971/18972 and servers on 25621/25622, asking `/recipes` for a crafting and a machine item. Sends no input but opens windows, so it is idle-guarded too. |
 | `python tools/idle.py --min 600` | Checks that nobody has used the PC for 10 minutes. `e2e_drive.py --idle-guard 600` checks this before every key it sends, and `--post-keys --printwindow` drive a game window that can't be brought to the front. |
 | `python assist.py --ws-test` | Starts only the app's real WebSocket server, with no mic, Claude or overlay POST. A push-to-talk press from the mod (or `fake_mod.py`) shows listening, thinking and a canned answer. |
 
@@ -72,6 +77,7 @@ against a fake mod.
 | app → mod → app | `{"type":"state_req","id":n}` → `{"type":"state","id":n,...}` |
 | app → mod → app | `{"type":"recipes_req","id":n,"item":"minecraft:piston"}` → `{"type":"recipes","id":n,"recipes":[{"type","category","machines","inputs":[{"ref","count"}],"makes","also"}]}` |
 | app → mod → app | `{"type":"recipes_req","id":n,"find":"piston"}` → `{"type":"recipes","id":n,"items":[{"id","name"}]}` |
+| mod → app | `{"type":"caps","recipes":"JEI"\|"REI"\|"RRV"\|"vanilla"\|"vanilla (server)"\|null}` whenever the recipe source changes (a viewer loads, a world is joined or left) |
 | app → mod → app | `{"type":"tag_count","id":n,"tag":"#c:ingots/iron"}` → `{"type":"tag_count","id":n,"count":k}` |
 
 Server → client (Minecraft networking, not the app): `moddecoder:rules` (`requireHeadset`, `headsetSlot`), an

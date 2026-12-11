@@ -34,6 +34,11 @@ RECIPES = {
     "minecraft:iron_ingot": [{
         "type": "minecraft:smelting", "category": "Smelting", "machines": ["minecraft:furnace"],
         "inputs": [{"ref": "minecraft:raw_iron", "count": 1}], "makes": 1}],
+    # the shape the no-viewer fallback gives a modded recipe type it can only read generically
+    "examplemod:alloy": [{
+        "type": "examplemod:alloying", "category": "Alloying", "machines": ["examplemod:alloy_smelter"],
+        "inputs": [{"ref": "#c:ingots/iron", "count": 1}, {"ref": "minecraft:coal", "count": 1}], "makes": 1,
+        "partial": True}],
 }
 NAMES = {"minecraft:piston": "Piston", "minecraft:sticky_piston": "Sticky Piston",
          "minecraft:piston_head": "Piston Head", "minecraft:iron_ingot": "Iron Ingot"}

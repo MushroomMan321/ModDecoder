@@ -1,6 +1,14 @@
 package com.moddecoded.moddecoder;
 
+import com.google.gson.JsonArray;
 import com.mojang.logging.LogUtils;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.IdentifierArgument;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -62,12 +70,37 @@ public final class ModDecoder {
         modBus.addListener(ModDecoder::onConfigLoad);
         modBus.addListener(ModDecoder::onConfigReload);
         NeoForge.EVENT_BUS.addListener(ModDecoder::onLogin);
+        NeoForge.EVENT_BUS.addListener(ModDecoder::onRegisterCommands);
     }
 
     private static void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
         // optional: clients or servers without ModDecoder can still connect; the client handler is registered in
         // ModDecoderClient (RegisterClientPayloadHandlersEvent), so this class stays free of client code
-        event.registrar("1").optional().playToClient(RulesPayload.TYPE, RulesPayload.CODEC);
+        var registrar = event.registrar("1").optional();
+        registrar.playToClient(RulesPayload.TYPE, RulesPayload.CODEC);
+        // recipe lookups for clients without a recipe viewer (see RecipesPayloads)
+        registrar.playToServer(RecipesPayloads.Request.TYPE, RecipesPayloads.Request.CODEC, RecipesPayloads::onRequest);
+        registrar.playToClient(RecipesPayloads.Reply.TYPE, RecipesPayloads.Reply.CODEC);
+    }
+
+    /**
+     * {@code /moddecoder_recipes <item>} (operators): what the no-viewer fallback answers for an item, straight from
+     * this server's RecipeManager. For pack makers checking a recipe override, and for testing without a client.
+     */
+    private static void onRegisterCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("moddecoder_recipes")
+                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .then(Commands.argument("item", IdentifierArgument.id()).executes(c -> {
+                    Identifier id = IdentifierArgument.getId(c, "item");
+                    Item item = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+                    if (item == null || item == Items.AIR) {
+                        c.getSource().sendFailure(Component.literal("Unknown item " + id));
+                        return 0;
+                    }
+                    JsonArray recipes = VanillaRecipes.recipesFor(c.getSource().getServer(), item, 10);
+                    c.getSource().sendSuccess(() -> Component.literal(recipes.toString()), false);
+                    return recipes.size();
+                })));
     }
 
     private static void onCreativeTabs(BuildCreativeModeTabContentsEvent event) {

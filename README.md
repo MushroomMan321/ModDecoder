@@ -27,8 +27,8 @@ or inside a full modpack. See the [roadmap](#roadmap).
   box at the top of the screen.
 - Claude gets a screenshot of the game plus exact game data from the mod: the looked-at block or entity (and its
   state, like a lit furnace), the blocks around it, both hands, dimension, biome, position and the open screen.
-- Recipe lookups come from JEI, so they match your pack, including its custom recipes. Without JEI the mod still
-  works, just without recipes.
+- Recipe lookups come from your recipe viewer (JEI, REI or RRV), so they match your pack, including its custom
+  recipes. Without one they come from the game's own recipes. See [Recipe viewers](#recipe-viewers).
 - Say "look it up" or "search the web" to have it search online.
 - Pack notes: put Markdown files in `app/context/` and they are sent with every question.
 
@@ -60,7 +60,8 @@ or inside a full modpack. See the [roadmap](#roadmap).
 ## What you need
 
 - **Windows 10 or 11.** The app uses Windows for the game screenshot and audio devices.
-- **Minecraft 26.1.2 with NeoForge** 26.1.2.126 or newer. JEI is optional but recommended.
+- **Minecraft 26.1.2 with NeoForge** 26.1.2.126 or newer. A recipe viewer (JEI, REI or RRV) is optional but
+  recommended.
 - **Python 3.11 or newer** from [python.org](https://www.python.org/downloads/) (tick "Add python.exe to PATH").
 - **A microphone and headphones.**
 - **A Claude account**, one of:
@@ -353,6 +354,32 @@ say what NeoForge's code leads us to expect.
 | ModDecoder | ModDecoder | The recipe crafts in a crafting table and shows in JEI. | The recipe and its advancement load on a dedicated server (one more recipe and advancement than without the mod). Crafting and JEI not yet tested in game. |
 | without ModDecoder | ModDecoder | Refused: the server has an item the client doesn't. NeoForge's message for this is "The server sent registries with unknown keys: ..." | Not yet tested in game. |
 
+## Recipe viewers
+
+The mod reads recipes from the first of these it finds, and the app's window says which (`mod link: hello ...
+(recipes: REI)`), as does the game log (`ModDecoder: recipe source REI`):
+
+1. **JEI** (Just Enough Items)
+2. **REI** (Roughly Enough Items)
+3. **RRV** (Reliable Recipe Viewer)
+4. **None:** the game's own recipes. In single player, from the world you're in. On a server, only if the server
+   has ModDecoder too; it answers from its recipes.
+
+With a viewer you get what its recipe screen shows: every mod's machines and recipe types, with ingredient counts.
+Without one, crafting, smelting, blasting, smoking, campfire, stonecutting and smithing recipes come out exactly
+(tags included). Other mods' recipe types are found only if they describe their result to the game, and their
+inputs are then marked "partial". Operators can see what the fallback gives with `/moddecoder_recipes <item>`.
+
+| Recipe viewer | Recipe lookups | Checked |
+|---|---|---|
+| JEI 29.53 | Yes, every category, tags as JEI shows them | In game (0.1.0, step 2) |
+| REI 26.1.819 | Yes, every category. REI doesn't keep a slot's tag, so a slot is shown as a tag only when its items are exactly that tag's. | Builds against REI's API. Not yet tested in game. |
+| RRV 9.0.3 | Yes, through RRV's client recipe cache (it has no public lookup API, so this may break with RRV updates). Slots show their tag when RRV knows it. | Builds against RRV. Not yet tested in game. |
+| EMI | No: EMI has no release for 26.1 yet. | |
+| None, single player | The world's own recipes | The same code checked on a dedicated server (below). Not yet tested in game. |
+| None, server with ModDecoder | The server's recipes, over the mod's optional network messages | Server side checked on a dedicated dev server with `/moddecoder_recipes`: piston, iron ingot (crafting, smelting, blasting), stone bricks (crafting, stonecutting), netherite sword (smithing), the Decoder Headset. The client side is not yet tested in game. |
+| None, server without ModDecoder | None ("no recipe viewer"), as before | Not yet tested in game |
+
 ## Privacy
 
 - Your voice is turned into text **on your PC** (faster-whisper). Audio is never uploaded.
@@ -373,7 +400,7 @@ say what NeoForge's code leads us to expect.
 | Nothing happens when I hold Home | Push-to-talk only works with no screen or chat open. Check the key in Controls > ModDecoder. |
 | "Claude didn't answer" | Run `claude -p "say hi"` in a terminal. If that fails, run `claude` and sign in again. |
 | It mishears mod names | Add the names to a file in `app/context/`, or switch `whisper_model` to a larger model (slower). |
-| Recipes say "no recipe viewer" | Install JEI. API-key mode can't look up recipes yet; use Claude Code. |
+| Recipes say "no recipe viewer" | Install JEI, REI or RRV, or put ModDecoder on the server too. API-key mode can't look up recipes yet; use Claude Code. |
 | The voice starts late | The voice comes from Microsoft's online service, which is sometimes slow. The text in the box is always first. |
 | "local model not reachable" | Start Ollama or LM Studio (and LM Studio's local server). Check `local_url`, and that `local_model` is downloaded: `ollama list`. |
 | Local model is very slow | The model doesn't fit in your graphics card's memory. Pick a smaller one from the table above. |

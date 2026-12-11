@@ -15,6 +15,11 @@ For modpacks and servers: an optional, craftable **Decoder Headset**.
 - The mod now loads on both sides (the headset, its recipe and the config live on the server). The keys, HUD and
   app link are still client only.
 - The app shows the server's headset rules in the tools endpoint's `/status` and `/state`.
+- Recipe lookups work with REI and RRV as well as JEI (in that order when several are installed), and without
+  any viewer: in single player from the world's own recipes, and on a server that has ModDecoder from the
+  server's recipes (optional `moddecoder:recipes_req` / `moddecoder:recipes` messages). Vanilla recipe types come
+  out exactly; other mods' types, when found, are marked "partial". EMI has no 26.1 release yet.
+- New operator command `/moddecoder_recipes <item>`: what the no-viewer fallback gives for an item.
 
 ## 0.1.0 (unreleased)
 

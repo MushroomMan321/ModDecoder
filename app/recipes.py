@@ -38,7 +38,7 @@ HERE = Path(__file__).resolve().parent
 PACK = HERE / "work" / "pack"
 INDEX = PACK / "index.json"
 CRAFTING = {"minecraft:crafting_shaped", "minecraft:crafting_shapeless", "crafting_shaped", "crafting_shapeless",
-            "minecraft:crafting"}  # the last: JEI's crafting category, when the mod answers
+            "minecraft:crafting"}  # the last: the crafting category, when the mod answers (any viewer, or none)
 TOOLS = os.environ.get("MODDECODER_TOOLS", "http://127.0.0.1:8772")
 OUT_KEYS = re.compile(r"^(result|results|output|outputs|itemresults|itemoutputs|item_output|result_item|"
                       r"outputitem|outputitems|products|product)$", re.I)
@@ -167,7 +167,7 @@ def _tools(path, **params):
 
 class ModIndex(dict):
     """by_out, filled on demand from the mod: item id -> [recipe in the same shape as the export's]."""
-    source = "the game (JEI, through the ModDecoder mod)"
+    source = "the game (its recipe viewer or, without one, its own recipes, through the ModDecoder mod)"
 
     def _load(self, item):
         if not dict.__contains__(self, item):
@@ -178,7 +178,8 @@ class ModIndex(dict):
                     machines = ", ".join(r.get("machines") or [])
                     recipes.append({
                         "id": r.get("type", "?"), "type": r.get("type", "?"),
-                        "label": r.get("category", r.get("type", "?")) + (f" in {machines}" if machines else ""),
+                        "label": r.get("category", r.get("type", "?")) + (f" in {machines}" if machines else "")
+                        + (" (partial: a modded recipe type, its inputs may be incomplete)" if r.get("partial") else ""),
                         "makes": int(r.get("makes") or 1),
                         "in": [(i["ref"], int(i.get("count") or 1)) for i in r.get("inputs") or []],
                         "also": [(a["ref"], int(a.get("count") or 1)) for a in r.get("also") or []]})

@@ -217,7 +217,7 @@ class ModLink:
         self.ptt = {}           # connection -> key held
         self.hello = None       # the last hello a mod sent (Minecraft version, mod names: later, speech hints)
         self.primary = None     # the connection that sent the last hello: requests go there
-        self.recipes = None     # the mod's recipe source ("JEI") or None
+        self.recipes = None     # the mod's recipe source ("JEI", "REI", "RRV", "vanilla", "vanilla (server)") or None
         self.last = None        # last assist state, sent to a mod when it connects (if still current)
         self.last_at = 0.0
         self.checklist = None   # last checklist sent: the poller pushes it every few seconds, mods get changes only

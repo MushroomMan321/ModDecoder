@@ -129,6 +129,9 @@ def main():
     out = recipes_py("need", "minecraft:piston", "2")
     check("recipes.py need -> totals", "2 minecraft:iron_ingot" in out and "6 #minecraft:planks" in out,
           out.replace("\n", "\n      "))
+    out = recipes_py("show", "examplemod:alloy")
+    check("a partial recipe (no-viewer fallback, modded type) is labelled as partial",
+          "Alloying in examplemod:alloy_smelter (partial:" in out, out.replace("\n", "\n      "))
     out = recipes_py("find", "piston")
     check("recipes.py find -> ids from the game", "minecraft:piston  (Piston)" in out, out.replace("\n", "\n      "))
 

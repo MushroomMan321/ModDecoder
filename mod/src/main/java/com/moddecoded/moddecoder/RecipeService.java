@@ -5,48 +5,105 @@ import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.neoforged.fml.ModList;
 
 /**
- * Answers {"type":"recipes_req","id":n,"item":"minecraft:piston"} (recipes that make it, from the installed
- * {@link RecipeSource}, i.e. JEI) and {"type":"recipes_req","id":n,"find":"words"} (item ids whose id or name has all
- * the words; works without JEI). Client thread only.
+ * Answers {"type":"recipes_req","id":n,"item":"minecraft:piston"} (recipes that make it, from the current
+ * {@link RecipeSource}) and {"type":"recipes_req","id":n,"find":"words"} (item ids whose id or name has all the
+ * words; works without any source). Client thread only.
+ *
+ * <p>The source, first one present: JEI, REI, RRV (each installed by its own package when that mod is loaded), then
+ * the game's own recipes: the integrated server's in single player, or a server that has ModDecoder. Otherwise none.
  */
 public final class RecipeService {
     private static final int MAX_RECIPES = 10;
     private static final int MAX_FOUND = 15;
 
-    private static volatile RecipeSource source;
+    private static volatile RecipeSource jei;
+    private static volatile RecipeSource rei;
+    private static volatile RecipeSource rrv;
+    private static String lastName = "";
 
     private RecipeService() {}
 
     /** Called by the JEI plugin (null when JEI's runtime goes away). */
     public static void setSource(RecipeSource s) {
-        source = s;
-        ModDecoder.LOGGER.info("ModDecoder: recipe source {}", s == null ? "none" : s.name());
-        JsonObject caps = new JsonObject();
-        caps.addProperty("type", "caps");
-        caps.addProperty("recipes", sourceName());
-        AppLink.INSTANCE.send(caps);
+        jei = s;
+        tick();
     }
 
-    /** Opens the recipe viewer (JEI) on the recipes that make this item; false without one. */
+    /** At client setup: REI and RRV, when they're installed. Their packages are only touched then. */
+    static void installViewers() {
+        if (ModList.get().isLoaded("roughlyenoughitems")) {
+            rei = load("REI", com.moddecoded.moddecoder.rei.ReiSupport::create);
+        }
+        if (ModList.get().isLoaded("rrv")) {
+            rrv = load("RRV", com.moddecoded.moddecoder.rrv.RrvSupport::create);
+        }
+    }
+
+    private static RecipeSource load(String name, java.util.function.Supplier<RecipeSource> factory) {
+        try {
+            return factory.get();
+        } catch (LinkageError | RuntimeException e) { // a viewer version whose API changed: carry on without it
+            ModDecoder.LOGGER.warn("ModDecoder: can't use {} for recipes", name, e);
+            return null;
+        }
+    }
+
+    /** The source in use right now, or null. */
+    static RecipeSource current() {
+        RecipeSource s = jei != null ? jei : rei != null ? rei : rrv;
+        if (s != null) {
+            return s;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getSingleplayerServer() != null) {
+            return VanillaRecipeSources.SINGLE_PLAYER;
+        }
+        ClientPacketListener conn = mc.getConnection();
+        if (conn != null && conn.hasChannel(RecipesPayloads.Request.TYPE)) {
+            return VanillaRecipeSources.SERVER;
+        }
+        return null;
+    }
+
+    /** Every client tick: when the source changes (a viewer loads, a world is joined or left), log and tell the app. */
+    static void tick() {
+        String name = sourceName();
+        String now = name == null ? "" : name;
+        if (!now.equals(lastName)) {
+            lastName = now;
+            ModDecoder.LOGGER.info("ModDecoder: recipe source {}", name == null ? "none" : name);
+            JsonObject caps = new JsonObject();
+            caps.addProperty("type", "caps");
+            caps.addProperty("recipes", name);
+            AppLink.INSTANCE.send(caps);
+        }
+    }
+
+    /** Opens the recipe viewer on the recipes that make this item; false without one. */
     static boolean showRecipes(ItemStack stack) {
-        RecipeSource s = source;
+        RecipeSource s = current();
         return s != null && s.showRecipes(stack);
     }
 
-    /** "JEI", or null without a recipe viewer. */
+    /** "JEI", "REI", "RRV", "vanilla", "vanilla (server)", or null without any. */
     static String sourceName() {
-        RecipeSource s = source;
+        RecipeSource s = current();
         return s == null ? null : s.name();
     }
 
-    static JsonObject answer(JsonObject req) {
+    /** The answer to a recipes_req; completes on whatever thread the source finishes on. */
+    static CompletableFuture<JsonObject> answer(JsonObject req) {
         JsonObject o = new JsonObject();
         o.addProperty("type", "recipes");
         if (req.has("id")) {
@@ -56,7 +113,7 @@ public final class RecipeService {
             String q = req.get("find").getAsString();
             o.addProperty("find", q);
             o.add("items", find(q));
-            return o;
+            return CompletableFuture.completedFuture(o);
         }
         String itemId = req.has("item") ? req.get("item").getAsString() : "";
         o.addProperty("item", itemId);
@@ -64,21 +121,31 @@ public final class RecipeService {
         Item item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
         if (item == null || item == Items.AIR) {
             o.addProperty("error", "unknown item id");
-            return o;
+            return CompletableFuture.completedFuture(o);
         }
-        RecipeSource s = source;
+        RecipeSource s = current();
         if (s == null) {
-            o.addProperty("error", "no recipe viewer (JEI) loaded");
-            return o;
+            o.addProperty("error", "no recipe viewer (JEI, REI or RRV), and the server doesn't have ModDecoder");
+            return CompletableFuture.completedFuture(o);
         }
         o.addProperty("source", s.name());
+        CompletableFuture<JsonArray> f;
         try {
-            o.add("recipes", s.recipesFor(new ItemStack(item), MAX_RECIPES));
+            f = s.recipesForAsync(new ItemStack(item), MAX_RECIPES);
         } catch (RuntimeException e) {
-            ModDecoder.LOGGER.warn("ModDecoder: recipe lookup for {} failed", itemId, e);
-            o.addProperty("error", "lookup failed: " + e);
+            f = CompletableFuture.failedFuture(e);
         }
-        return o;
+        return f.handle((recipes, e) -> {
+            if (e != null) {
+                Throwable cause = e instanceof java.util.concurrent.CompletionException && e.getCause() != null
+                        ? e.getCause() : e;
+                ModDecoder.LOGGER.warn("ModDecoder: recipe lookup for {} from {} failed", itemId, s.name(), cause);
+                o.addProperty("error", "lookup failed: " + cause);
+            } else {
+                o.add("recipes", recipes);
+            }
+            return o;
+        });
     }
 
     private static JsonArray find(String query) {
