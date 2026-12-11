@@ -17,7 +17,7 @@ ModDecoder has two parts that run on your PC:
   Claude (or a model running on your own PC), and reads the answer aloud. The mod talks to it over a local connection (`127.0.0.1`, nothing is opened
   to the internet or your network).
 
-**Status:** early and private. Tested in NeoForge dev clients and servers (JEI, REI, RRV, no viewer), and with a real
+**Status:** early. Tested in NeoForge dev clients and servers (JEI, REI, RRV, no viewer), and with a real
 microphone in FTB Evolution 2 (467 mods). See the [roadmap](#roadmap).
 
 ## Features
@@ -439,8 +439,8 @@ inputs are then marked "partial". Operators can see what the fallback gives with
 - [ ] More Minecraft versions and loaders.
 
 **Release**
-- [ ] Private GitHub repository with tagged releases.
-- [ ] Public GitHub page, then CurseForge and Modrinth.
+- [x] GitHub repository (public) with tagged releases.
+- [ ] CurseForge and Modrinth.
 
 ## Third-party services and licenses
 
