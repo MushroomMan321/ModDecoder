@@ -117,6 +117,11 @@ public final class RecipeService {
         }
         String itemId = req.has("item") ? req.get("item").getAsString() : "";
         o.addProperty("item", itemId);
+        if (Minecraft.getInstance().level == null) {
+            // on the title screen item data isn't loaded yet (new ItemStack throws "Components not bound yet")
+            o.addProperty("error", "not in a world yet: recipes can be looked up once a world is loaded");
+            return CompletableFuture.completedFuture(o);
+        }
         Identifier id = Identifier.tryParse(itemId);
         Item item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
         if (item == null || item == Items.AIR) {

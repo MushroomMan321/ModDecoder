@@ -48,10 +48,21 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+OWN = {"last": None}  # when we woke the display (our own input, which resets the idle timer)
+
+
+def wake_display():
+    """A zero-distance mouse move: wakes a display that slept while the PC was idle (screenshots come out white)."""
+    import e2e_drive
+    e2e_drive.wake_display()
+    OWN["last"] = time.time()
+
+
 def guard(what, min_idle):
     s = idle_seconds()
-    log(f"idle guard before {what}: idle {s:.0f}s")
-    if s < min_idle:
+    ours = OWN["last"] is not None and time.time() - s <= OWN["last"] + 1.0  # no input since our wake-up
+    log(f"idle guard before {what}: idle {s:.0f}s{' (since our display wake-up)' if ours else ''}")
+    if s < min_idle and not ours:
         raise OwnerActive(what)
 
 
@@ -147,6 +158,50 @@ def shot(out, name, run_name):
         log("screenshot failed:", e)
 
 
+def client_hwnd(run_name):
+    import win32gui
+    import win32process
+    pids = game_pids(run_name)
+    found = []
+
+    def cb(h, _):
+        if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h).startswith("GLFW"):
+            if win32process.GetWindowThreadProcessId(h)[1] in pids:
+                found.append(h)
+    win32gui.EnumWindows(cb, None)
+    return found[0] if found else None
+
+
+def click(hwnd, fx, fy):
+    """A left click posted to the window at (fx, fy) of its client area (no focus needed, not real input)."""
+    import win32gui
+    _, _, w, h = win32gui.GetClientRect(hwnd)
+    x, y = int(w * fx), int(h * fy)
+    lp = (y << 16) | (x & 0xFFFF)
+    user = ctypes.windll.user32
+    user.PostMessageW(hwnd, 0x0200, 0, lp)  # WM_MOUSEMOVE
+    time.sleep(0.2)
+    user.PostMessageW(hwnd, 0x0201, 1, lp)  # WM_LBUTTONDOWN
+    time.sleep(0.1)
+    user.PostMessageW(hwnd, 0x0202, 0, lp)  # WM_LBUTTONUP
+
+
+def proceed_past_load_warnings(client, run_name):
+    """REI on 26.1 triggers NeoForge's "@OnlyIn" load warning screen, which stops quick play until someone presses
+    "Proceed to main menu" (bottom left button). Real players see it too."""
+    if not client.wait_for(r"OnlyInWarningsHandler", 120):
+        return
+    for _ in range(60):
+        h = client_hwnd(run_name)
+        if h:
+            break
+        time.sleep(1)
+    time.sleep(20)  # the screen shows after loading finishes
+    if h:
+        log("load warning screen: pressing Proceed to main menu")
+        click(h, 0.30, 0.94)
+
+
 def scenario(name, out, props, props_plain, min_idle, results):
     viewer = {"rei": "rei", "rrv": "rrv", "jei": "jei"}.get(name, "none")
     guard(name, min_idle)
@@ -169,7 +224,12 @@ def scenario(name, out, props, props_plain, min_idle, results):
         guard(f"{name}: client launch", min_idle)
         client = gradle(f"client-{name}", "runClient", out, f"-Pviewer={viewer}", *quick, run_name="client")
         procs.append(client)
-        src = client.wait_for(r"ModDecoder: recipe source (?!none)[^\r\n]*", 420)
+        if viewer == "rei":
+            proceed_past_load_warnings(client, "client")
+        if server is None and not client.wait_for(r"joined the game", 420):
+            log(f"{name}: the single-player world never loaded")
+        # on a server without ModDecoder and no viewer the source stays "none": don't wait the full 7 minutes for it
+        src = client.wait_for(r"ModDecoder: recipe source (?!none)[^\r\n]*", 90 if name == "none-plain" else 420)
         time.sleep(15)  # the viewer's index, and the app link
         r = {"scenario": name, "viewer": viewer, "source_log": src.group(0) if src else None,
              "status": get("/status")}
@@ -200,6 +260,9 @@ def main():
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x2)  # keep the display on (not input)
+    guard("start", a.min_idle)
+    wake_display()
+    time.sleep(3)
     props = MOD / "run" / "server" / "server.properties"
     props_plain = MOD / "run" / "server-plain" / "server.properties"
     # the client's single-player world: a copy of the dev server's world (made by a server run beforehand)

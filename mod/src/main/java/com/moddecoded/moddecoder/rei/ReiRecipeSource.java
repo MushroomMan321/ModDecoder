@@ -47,8 +47,8 @@ final class ReiRecipeSource implements RecipeSource {
         for (Map.Entry<DisplayCategory<?>, List<DisplaySpec>> e : map.entrySet()) {
             DisplayCategory<?> category = e.getKey();
             Identifier catId = category.getCategoryIdentifier().getIdentifier();
-            if (catId.getPath().contains("information")) {
-                continue; // info pages, not recipes
+            if (catId.getPath().contains("information") || catId.getPath().endsWith("/tag")) {
+                continue; // info pages and tag listings ("what's in #minecraft:..."), not recipes
             }
             List<String> machines = new ArrayList<>();
             CategoryRegistry.getInstance().get(category.getCategoryIdentifier()).getWorkstations()

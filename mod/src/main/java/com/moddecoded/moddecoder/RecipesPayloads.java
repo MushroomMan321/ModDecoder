@@ -53,9 +53,22 @@ public final class RecipesPayloads {
         }
     }
 
-    /** Last lookup time per player: each lookup scans every recipe on the server thread, so a client can't spam it. */
-    private static final java.util.Map<java.util.UUID, Long> LAST = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final long MIN_GAP_MS = 100;
+    /** Per player: each lookup scans every recipe on the server thread, so a client can't spam them. */
+    private static final java.util.Map<java.util.UUID, double[]> BUCKETS = new java.util.concurrent.ConcurrentHashMap<>();
+    /** A burst of up to 60 lookups (the app's "need" asks for a whole recipe tree at once), then 20 a second. */
+    private static final double BURST = 60, PER_SECOND = 20;
+
+    /** Token bucket per player: true when this lookup may run. Only touched on the server thread. */
+    private static boolean allow(java.util.UUID player, long now) {
+        double[] b = BUCKETS.computeIfAbsent(player, k -> new double[] {BURST, now});
+        b[0] = Math.min(BURST, b[0] + (now - b[1]) / 1000.0 * PER_SECOND);
+        b[1] = now;
+        if (b[0] < 1) {
+            return false;
+        }
+        b[0] -= 1;
+        return true;
+    }
 
     /** Server side, on the server thread. */
     static void onRequest(Request req, IPayloadContext context) {
@@ -63,8 +76,7 @@ public final class RecipesPayloads {
         Identifier id = Identifier.tryParse(req.item());
         Item item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
         long now = System.currentTimeMillis();
-        Long last = context.player() == null ? null : LAST.put(context.player().getUUID(), now);
-        if (last != null && now - last < MIN_GAP_MS) {
+        if (context.player() != null && !allow(context.player().getUUID(), now)) {
             o.addProperty("error", "too many recipe lookups, try again");
         } else if (item == null || item == Items.AIR || !(context.player() instanceof ServerPlayer player)) {
             o.addProperty("error", "unknown item id");
