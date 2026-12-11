@@ -242,6 +242,8 @@ def main():
     d.PRINTWINDOW["on"] = True
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x2)  # keep the display on (not input)
     d.guard("start")
+    d.wake_display()
+    time.sleep(3)
 
     results, procs = [], []
     server = None
@@ -298,6 +300,8 @@ def main():
 
             if "c" in phases:
                 mark = len(server.text())
+                rcon(SERVER + 10, props, "clear Dev")  # the dev world keeps the inventory from earlier runs
+                time.sleep(1)
                 write_server_config("server", True, "any")
                 ok = server.wait_for(r"server config reloaded: requireHeadset=true", 30)
                 time.sleep(2)

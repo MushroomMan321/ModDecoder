@@ -88,6 +88,14 @@ def key(vk, scan, up, extended):
         raise OSError(f"SendInput failed ({ctypes.get_last_error()})")
 
 
+def wake_display():
+    """A zero-distance mouse move: wakes a display that went to sleep while the PC was idle (screenshots of a
+    sleeping display come out white). Counts as our own input for the idle guard."""
+    inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=0x0001, time=0, dwExtraInfo=0)))
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+    _injected["last"] = time.time()
+
+
 # ---------- window ----------
 
 WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
