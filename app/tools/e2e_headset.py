@@ -43,8 +43,8 @@ KEYS = {"home": (0x24, 0x47, True), "esc": (0x1B, 0x01, False), "t": (0x54, 0x14
         "f5": (0x74, 0x3F, False), "f1": (0x70, 0x3B, False)}
 
 
-def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+def log(*a, sep=" "):
+    print(time.strftime("%H:%M:%S"), *a, sep=sep, flush=True)
 
 
 class Proc:
@@ -105,7 +105,7 @@ def game_pids(run_name):
 
 def gradle(name, task, *extra):
     env = {**os.environ, "JAVA_HOME": JAVA_HOME}
-    return Proc(name, ["cmd", "/c", "gradlew.bat", task, "--console=plain", *extra], MOD,
+    return Proc(name, ["cmd", "/c", str(MOD / "gradlew.bat"), task, "--console=plain", *extra], MOD,
                 MOD / "run" / f"{name}-e2e.log", env)
 
 

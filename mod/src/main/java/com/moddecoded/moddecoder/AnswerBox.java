@@ -28,6 +28,7 @@ final class AnswerBox {
     private static volatile String hint;
     private static volatile int hintColor;
     private static volatile long hintUntil;
+    private static volatile long hintAt;
 
     private AnswerBox() {}
 
@@ -67,7 +68,8 @@ final class AnswerBox {
     static void showHint(String text, int color) {
         hint = text;
         hintColor = color;
-        hintUntil = System.currentTimeMillis() + HINT_MILLIS;
+        hintAt = System.currentTimeMillis();
+        hintUntil = hintAt + HINT_MILLIS;
     }
 
     /** Draws the box (or a hint) and returns where, or null. */
@@ -79,8 +81,10 @@ final class AnswerBox {
             current = null; // an answer goes away by itself (the app sends no hide after it)
             s = null;
         }
-        if (s == null) {
-            if (System.currentTimeMillis() < hintUntil && hint != null) {
+        // a hint newer than the box's content (e.g. "You need a Decoder Headset" over the last answer) wins
+        boolean hintNewer = System.currentTimeMillis() < hintUntil && hint != null && (s == null || hintAt >= s.at());
+        if (s == null || hintNewer) {
+            if (hintNewer) {
                 List<Hud.Line> l = List.of(new Hud.Line(Component.literal(hint).getVisualOrderText(), hintColor));
                 return draw(g, font, l, 200);
             }
