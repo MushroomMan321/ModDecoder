@@ -122,6 +122,18 @@ def main():
           status.get("rules", {}).get("required") is True and state.get("rules", {}).get("slot") == "head",
           f"status rules={status.get('rules')}")
 
+    # 4c. Curios: a headset worn in a Curios slot is in the inventory counts, listed by slot, in /state and context
+    on_mod(mod.push_inv({"minecraft:cobblestone": 3, "moddecoder:decoder_headset": 1},
+                        curios={"head": {"moddecoder:decoder_headset": 1}}))
+    time.sleep(0.3)
+    state = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{TOOLS_PORT}/state", timeout=5).read())
+    ctx = assist.format_state(assist.MODS.state or {}, assist.MODS.inv, assist.MODS.curios)
+    check("Curios: worn items show in /state (inventory + curios) and in Claude's context",
+          state.get("inventory", {}).get("moddecoder:decoder_headset") == 1
+          and state.get("curios") == {"head": {"moddecoder:decoder_headset": 1}}
+          and "worn in Curios slots (counted in the inventory too): head: moddecoder:decoder_headset=1" in ctx,
+          f"curios={state.get('curios')}")
+
     # 5. recipes.py through the tools endpoint (what the Claude session runs)
     out = recipes_py("show", "minecraft:piston")
     check("recipes.py show -> JEI recipes from the mod", "Crafting in minecraft:crafting_table makes 1" in out

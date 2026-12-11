@@ -1,7 +1,11 @@
 package com.moddecoded.moddecoder;
 
 import com.google.gson.JsonObject;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.client.Minecraft;
@@ -14,8 +18,9 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 /**
- * Pushes the player's inventory ({"type":"inv","items":{id:n},"tags":{"#tag":n}}) when it changes, 250 ms after the
- * last change, and once on connect. No timer: each client tick compares the slots (cheap) and sends only on a change.
+ * Pushes the player's inventory ({"type":"inv","items":{id:n},"tags":{"#tag":n},"curios":{slot:{id:n}}}) when it
+ * changes, 250 ms after the last change, and once on connect. With Curios installed, what's in the player's Curios
+ * slots counts too (in "items" and "tags", and listed by slot in "curios"). No timer: each client tick compares the slots (cheap) and sends only on a change.
  *
  * <p>Tags: the app asks {"type":"tag_count","id":n,"tag":"#c:ingots/steel"}; the answer comes right away and the tag
  * is then counted in every later inv push ("tags"), so checklist steps that need a tag tick off from pushes too.
@@ -46,10 +51,11 @@ final class InventoryWatcher {
             return;
         }
         Inventory inv = mc.player.getInventory();
+        List<CuriosCompat.Worn> worn = CuriosCompat.equipped(mc.player);
         int n = inv.getContainerSize();
-        int[] now = new int[n * 2];
-        for (int i = 0; i < n; i++) {
-            ItemStack s = inv.getItem(i);
+        int[] now = new int[(n + worn.size()) * 2];
+        for (int i = 0; i < n + worn.size(); i++) {
+            ItemStack s = i < n ? inv.getItem(i) : worn.get(i - n).stack();
             now[i * 2] = s.isEmpty() ? -1 : BuiltInRegistries.ITEM.getId(s.getItem());
             now[i * 2 + 1] = s.getCount();
         }
@@ -62,17 +68,33 @@ final class InventoryWatcher {
         if (sendNow || (dirty && t - changedAt >= DEBOUNCE_MS)) {
             sendNow = false;
             dirty = false;
-            AppLink.INSTANCE.send(message(inv));
+            AppLink.INSTANCE.send(message(inv, worn));
         }
     }
 
-    private static JsonObject message(Inventory inv) {
+    private static JsonObject message(Inventory inv, List<CuriosCompat.Worn> worn) {
         JsonObject o = new JsonObject();
         o.addProperty("type", "inv");
-        o.add("items", StateSnapshot.counts(inv, 0, inv.getContainerSize()));
+        Map<String, Integer> items = new LinkedHashMap<>();
+        for (ItemStack s : stacks(inv, worn)) {
+            items.merge(BuiltInRegistries.ITEM.getKey(s.getItem()).toString(), s.getCount(), Integer::sum);
+        }
+        JsonObject io = new JsonObject();
+        items.forEach(io::addProperty);
+        o.add("items", io);
+        if (!worn.isEmpty()) {
+            JsonObject curios = new JsonObject();
+            for (CuriosCompat.Worn w : worn) {
+                JsonObject slot = curios.has(w.slot()) ? curios.getAsJsonObject(w.slot()) : new JsonObject();
+                String id = BuiltInRegistries.ITEM.getKey(w.stack().getItem()).toString();
+                slot.addProperty(id, (slot.has(id) ? slot.get(id).getAsInt() : 0) + w.stack().getCount());
+                curios.add(w.slot(), slot);
+            }
+            o.add("curios", curios);
+        }
         JsonObject tags = new JsonObject();
         for (String tag : WATCHED_TAGS) {
-            Integer c = countTag(inv, tag);
+            Integer c = countTag(stacks(inv, worn), tag);
             if (c != null) {
                 tags.addProperty(tag, c);
             }
@@ -90,7 +112,8 @@ final class InventoryWatcher {
             o.add("id", req.get("id"));
         }
         o.addProperty("tag", tag);
-        Integer c = mc.player == null ? null : countTag(mc.player.getInventory(), tag);
+        Integer c = mc.player == null ? null
+                : countTag(stacks(mc.player.getInventory(), CuriosCompat.equipped(mc.player)), tag);
         if (c == null) {
             o.add("count", com.google.gson.JsonNull.INSTANCE);
         } else {
@@ -102,16 +125,27 @@ final class InventoryWatcher {
         return o;
     }
 
-    private static Integer countTag(Inventory inv, String tag) {
+    /** The non-empty stacks in the inventory (armor and offhand included) and the Curios slots. */
+    private static List<ItemStack> stacks(Inventory inv, List<CuriosCompat.Worn> worn) {
+        List<ItemStack> out = new ArrayList<>();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            if (!inv.getItem(i).isEmpty()) {
+                out.add(inv.getItem(i));
+            }
+        }
+        worn.forEach(w -> out.add(w.stack()));
+        return out;
+    }
+
+    private static Integer countTag(List<ItemStack> stacks, String tag) {
         Identifier id = Identifier.tryParse(tag.startsWith("#") ? tag.substring(1) : tag);
         if (id == null) {
             return null;
         }
         TagKey<Item> key = TagKey.create(Registries.ITEM, id);
         int c = 0;
-        for (int i = 0; i < inv.getContainerSize(); i++) {
-            ItemStack s = inv.getItem(i);
-            if (!s.isEmpty() && s.is(key)) {
+        for (ItemStack s : stacks) {
+            if (s.is(key)) {
                 c += s.getCount();
             }
         }

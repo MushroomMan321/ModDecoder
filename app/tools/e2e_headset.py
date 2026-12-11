@@ -12,6 +12,8 @@ Phases (see the README's compatibility table):
   d  the recipe: the inventory icon and tooltip, JEI's recipe screen (R over the item), the app's recipe lookup
   e  a client WITHOUT the mod -> server with it: expected to be refused (the message is quoted from the log)
   a  client with the mod -> server WITHOUT it: connects, asking works, no headset needed
+  k  Curios (adds -Pcurios to the dev runs): requireHeadset=true; no headset -> refused; the headset in the Curios
+     head slot -> asking works with headsetSlot "any" and "head"; the app's /state lists it under "curios"
 """
 
 import argparse
@@ -38,7 +40,7 @@ JAVA_HOME = r"C:\Program Files\Java\jdk-25.0.2"
 APP_WS, APP_TOOLS = 18871, 18872
 SERVER, SERVER_PLAIN = 25601, 25602
 WM_CHAR, WM_MOUSEMOVE = 0x0102, 0x0200
-KEYS = {"home": (0x24, 0x47, True), "esc": (0x1B, 0x01, False), "t": (0x54, 0x14, False),
+KEYS = {"g": (0x47, 0x22, False), "home": (0x24, 0x47, True), "esc": (0x1B, 0x01, False), "t": (0x54, 0x14, False),
         "enter": (0x0D, 0x1C, False), "e": (0x45, 0x12, False), "r": (0x52, 0x13, False),
         "f5": (0x74, 0x3F, False), "f1": (0x70, 0x3B, False)}
 
@@ -98,14 +100,17 @@ def game_pids(run_name):
     pids = []
     for line in out.splitlines():
         pid, _, cmd = line.partition("\t")
-        if "ModDecoder-headset" in cmd and f"{run_name}RunVmArgs" in cmd:
+        if MOD.parent.name in cmd and f"{run_name}RunVmArgs" in cmd:
             pids.append(int(pid))
     return pids
 
 
+GRADLE_EXTRA = []  # e.g. -Pcurios, for every dev run
+
+
 def gradle(name, task, *extra):
     env = {**os.environ, "JAVA_HOME": JAVA_HOME}
-    return Proc(name, ["cmd", "/c", str(MOD / "gradlew.bat"), task, "--console=plain", *extra], MOD,
+    return Proc(name, ["cmd", "/c", str(MOD / "gradlew.bat"), task, "--console=plain", *GRADLE_EXTRA, *extra], MOD,
                 MOD / "run" / f"{name}-e2e.log", env)
 
 
@@ -238,6 +243,8 @@ def main():
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     phases = a.phases.split(",")
+    if "k" in phases:
+        GRADLE_EXTRA.append("-Pcurios")
     d.GUARD.update(on=True, min_idle=a.min_idle)
     d.PRINTWINDOW["on"] = True
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x2)  # keep the display on (not input)
@@ -272,13 +279,13 @@ def main():
         if not app.wait_for(r"ready\. hold", 180):
             raise SystemExit("app didn't start")
 
-        if any(p in phases for p in ("b", "c", "d", "e")):
+        if any(p in phases for p in ("b", "c", "d", "e", "k")):
             server = gradle("server", "runServer")
             procs.append(server)
             if not server.wait_for(r"Done \(", 300, fail=r"Exception in server tick|Crash"):
                 raise SystemExit("server didn't start")
 
-        if any(p in phases for p in ("b", "c", "d")):
+        if any(p in phases for p in ("b", "c", "d", "k")):
             client = gradle("client", "runClient", f"-PquickPlay=127.0.0.1:{SERVER}")
             procs.append(client)
             c = Client("client", client, out)
@@ -333,6 +340,45 @@ def main():
                 c.key("f1")
                 c.key("f5")
                 time.sleep(0.5)
+
+            if "k" in phases:
+                rcon(SERVER + 10, props, "clear Dev", "curios clear Dev",
+                     "item replace entity Dev armor.head with minecraft:air")
+                write_server_config("server", True, "any")
+                server.wait_for(r"server config reloaded: requireHeadset=true, headsetSlot=any", 30)
+                time.sleep(3)
+                ask_and_check(c, app, "curios test without a headset", False, "k1-curios-no-headset", results)
+                mark = len(app.text())
+                out_r = rcon(SERVER + 10, props, "curios replace head 0 Dev with moddecoder:decoder_headset")
+                results.append({"check": "k curios replace", "rcon": out_r.strip()})
+                time.sleep(3)
+                ask_and_check(c, app, "curios test in the head slot", True, "k2-curios-any", results)
+                write_server_config("server", True, "head")
+                server.wait_for(r"server config reloaded: requireHeadset=true, headsetSlot=head", 30)
+                time.sleep(3)
+                ask_and_check(c, app, "curios test worn rule", True, "k3-curios-head", results)
+                rules = re.findall(r"mod link: server rules: [^\n]*", app_log_since(app, mark))
+                results.append({"check": "k rules lines", "lines": rules[-3:]})
+                try:
+                    st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{APP_TOOLS}/state", timeout=10).read())
+                except Exception as e:  # noqa: BLE001
+                    st = {"error": str(e)}
+                (out / "k4-state.json").write_text(json.dumps(st, indent=1), encoding="utf-8")
+                ok = (st.get("curios", {}).get("head", {}).get("moddecoder:decoder_headset") == 1
+                      and st.get("inventory", {}).get("moddecoder:decoder_headset") == 1)
+                results.append({"check": "k4 /state lists the Curios slot", "ok": ok, "curios": st.get("curios"),
+                                "inventory_headset": st.get("inventory", {}).get("moddecoder:decoder_headset")})
+                log("PASS" if ok else "FAIL", "k4 /state curios:", st.get("curios"))
+                c.key("g")  # Curios' own screen
+                time.sleep(1.5)
+                c.shot("k5-curios-screen")
+                c.key("esc")
+                time.sleep(0.5)
+                rcon(SERVER + 10, props, "curios clear Dev")
+                time.sleep(2)
+                ask_and_check(c, app, "curios test after removing it", False, "k6-curios-removed", results)
+                write_server_config("server", False, "any")
+                server.wait_for(r"requireHeadset=false, headsetSlot=any", 30)
 
             if "d" in phases:
                 write_server_config("server", False, "any")

@@ -42,6 +42,11 @@ repositories {
         content { includeGroup 'dev.architectury' }
     }
     maven {
+        name = 'Curios'
+        url = 'https://maven.theillusivec4.top/'
+        content { includeGroup 'top.theillusivec4.curios' }
+    }
+    maven {
         name = 'Modrinth (RRV)'
         url = 'https://api.modrinth.com/maven'
         content { includeGroup 'maven.modrinth' }
@@ -142,6 +147,12 @@ dependencies {
     compileOnly("me.shedaniel:RoughlyEnoughItems-api-neoforge:${rei_version}") { transitive = false }
     compileOnly("dev.architectury:architectury-neoforge:${architectury_version}") { transitive = false } // REI's API uses its FluidStack
     compileOnly("maven.modrinth:rrv:${rrv_version}") { transitive = false }
+    // Curios, optional too: its API classes are only used from the curios package, loaded only when Curios is.
+    // -Pcurios adds the full Curios to dev runs.
+    compileOnly("top.theillusivec4.curios:curios-neoforge:${curios_version}:api") { transitive = false }
+    if (project.hasProperty('curios')) {
+        localRuntime "top.theillusivec4.curios:curios-neoforge:${curios_version}"
+    }
     // The viewer in dev runs (localRuntime: not published as a dependency), see devViewer above.
     if (devViewer == 'jei') {
         localRuntime "mezz.jei:jei-${minecraft_version}-neoforge:${jei_version}"

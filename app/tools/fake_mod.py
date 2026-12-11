@@ -78,9 +78,13 @@ class FakeMod:
         await self.ws.send(json.dumps(msg))
         self.log("->", json.dumps(msg)[:160])
 
-    async def push_inv(self, items):
+    async def push_inv(self, items, curios=None):
+        """curios: {slot: {id: n}}, also counted in items, as the mod does with Curios installed."""
         self.inv = dict(items)
-        await self.send({"type": "inv", "items": self.inv, "tags": {t: self.tag_count(t) for t in self.watched}})
+        msg = {"type": "inv", "items": self.inv, "tags": {t: self.tag_count(t) for t in self.watched}}
+        if curios:
+            msg["curios"] = curios
+        await self.send(msg)
 
     async def run(self, script):
         """Connects, says hello, then runs `await script(self)` while answering requests in the background."""

@@ -12,6 +12,8 @@ ModDecoder, see the [README](../README.md).
   `ModList` has `roughlyenoughitems` or `rrv`), and `VanillaRecipes` (the RecipeManager; no viewer). Keep viewer
   classes inside their package. All of them build the same JSON through `RecipeJson`. Order: JEI, REI, RRV, then
   the integrated server (single player) or a server with ModDecoder (`moddecoder:recipes_req`/`recipes`).
+- Curios: `CuriosCompat` (always loaded) calls the `curios` package only when `ModList` has `curios`. `-Pcurios`
+  adds Curios 15 to dev runs. The headset's slot is the item tag `data/curios/tags/item/head.json`.
 - Dev runs load one viewer: `-Pviewer=jei` (default), `rei`, `rrv` or `none` (also `-Prei`, `-Prrv`, `-PnoJei`).
   `-PquickPlayWorld=<save>` opens a single-player world from `run/client/saves`.
 - Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
@@ -70,7 +72,7 @@ against a fake mod.
 |---|---|
 | mod → app | `{"type":"hello","mc":"26.1.2","mods":[...],"recipes":"JEI"\|null}` on connect; `{"type":"caps","recipes":...}` when that changes |
 | mod → app | `{"type":"ptt","down":true\|false}`, with a `{"type":"state","reason":"ptt",...}` sent just before each press |
-| mod → app | `{"type":"inv","items":{"minecraft:cobblestone":3},"tags":{"#c:ingots/iron":1}}` on change |
+| mod → app | `{"type":"inv","items":{"minecraft:cobblestone":3},"tags":{"#c:ingots/iron":1},"curios":{"head":{"moddecoder:decoder_headset":1}}}` on change; `items` and `tags` include what's in Curios slots, `curios` (only with Curios) lists it by slot |
 | mod → app | `{"type":"rules","server_has_mod":b,"required":b,"slot":"any"\|"head","has_headset":b}` when the server's headset rules or the player's headset change. The mod blocks questions itself; the app shows this in the tools endpoint's `/status` and `/state`. |
 | app → mod | `{"type":"assist","state":"listening"\|"thinking"\|"answer"\|"hide","q":"...","a":"..."}` |
 | app → mod | `{"type":"checklist","data":{...}}` (changes only, plus the current one on connect; drawn as the checklist panel) |

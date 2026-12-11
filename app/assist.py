@@ -223,6 +223,7 @@ class ModLink:
         self.checklist = None   # last checklist sent: the poller pushes it every few seconds, mods get changes only
         self.state, self.state_at = None, 0.0      # last "state" snapshot from the mod
         self.inv, self.inv_tags, self.inv_at = None, {}, 0.0  # last inventory push
+        self.curios = {}        # {slot type: {id: n}}: what's in the player's Curios slots (also counted in inv)
         self.inv_event = threading.Event()         # set on every inventory push (the checklist wakes up)
         self.world = None       # {"key": "server:host:port" | "local:World name", "name": ...} from the mod
         self.prefs = {}         # the mod's settings that concern the app: {"screenshot": bool, "world_state": bool}
@@ -280,6 +281,7 @@ class ModLink:
                 if self.primary is ws:
                     self.primary = None
                     self.inv, self.inv_tags, self.state, self.recipes = None, {}, None, None
+                    self.curios = {}
                     self.world, self.prefs, self.rules = None, {}, {}
             log("mod link: client disconnected")
 
@@ -320,6 +322,7 @@ class ModLink:
             self.state, self.state_at = msg, time.time()
         elif kind == "inv":
             self.inv, self.inv_at = msg.get("items") or {}, time.time()
+            self.curios = msg.get("curios") or {}
             self.inv_tags.update(msg.get("tags") or {})
             self.inv_event.set()
         if "id" in msg and kind in ("state", "recipes", "tag_count"):
@@ -421,7 +424,7 @@ def start_tools(port):
             elif u.path == "/state":
                 reply = MODS.request({"type": "state_req"}, 3)
                 if reply is not None:
-                    reply = {**reply, "rules": MODS.rules}
+                    reply = {**reply, "rules": MODS.rules, "inventory": MODS.inv or {}, "curios": MODS.curios}
             else:
                 return self._json(404, {"error": "unknown path"})
             what = q.get("item") or q.get("q") or ""
@@ -452,7 +455,7 @@ def start_tools(port):
     log(f"tools endpoint: http://127.0.0.1:{port} (recipes.py asks the mod through it)")
 
 
-def format_state(st, inv=None):
+def format_state(st, inv=None, curios=None):
     """The mod's state snapshot as short lines for Claude's message."""
     if not st or not st.get("in_world"):
         return None
@@ -500,6 +503,9 @@ def format_state(st, inv=None):
     if inv:
         top = sorted(inv.items(), key=lambda kv: -kv[1])[:40]
         lines.append("inventory: " + " ".join(f"{k}={n}" for k, n in top))
+    if curios:
+        lines.append("worn in Curios slots (counted in the inventory too): " + ", ".join(
+            f"{slot}: " + " ".join(f"{k}={n}" for k, n in items.items()) for slot, items in curios.items()))
     return "\n".join(lines)
 
 
@@ -686,7 +692,7 @@ def add_world(shot):
         def from_mod():
             t = time.time()
             st = MODS.fresh_state(3.0) or MODS.request({"type": "state_req"}, 1.5)
-            shot["world"] = format_state(st, MODS.inv)
+            shot["world"] = format_state(st, MODS.inv, MODS.curios)
             shot["world_source"] = "mod"
             log(f"world data from the mod {'yes' if shot['world'] else 'none'} ({time.time() - t:.2f}s)")
             shot["world_done"].set()

@@ -72,7 +72,7 @@ def game_pids(run_name):
                           "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"],
                          capture_output=True, text=True).stdout
     return [int(line.split("\t")[0]) for line in out.splitlines()
-            if "ModDecoder-viewers" in line and f"{run_name}RunVmArgs" in line]
+            if MOD.parent.name in line and f"{run_name}RunVmArgs" in line]
 
 
 class Proc:

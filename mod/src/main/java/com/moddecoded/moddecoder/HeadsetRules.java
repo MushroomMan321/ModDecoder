@@ -38,7 +38,8 @@ public final class HeadsetRules {
             .define("requireHeadset", false);
     public static final ModConfigSpec.ConfigValue<String> HEADSET_SLOT = BUILDER
             .comment("Where the headset must be when requireHeadset is true:",
-                    "\"any\" = anywhere in the inventory, worn included; \"head\" = worn on the head.")
+                    "\"any\" = anywhere in the inventory, worn included; \"head\" = worn on the head",
+                    "(or in any Curios slot, when Curios is installed).")
             // a validator, not defineInList(List.of(...)): that NPEs while writing a new file (List.of rejects null)
             .define("headsetSlot", "any", o -> "any".equals(o) || "head".equals(o));
 
@@ -58,6 +59,9 @@ public final class HeadsetRules {
         }
         if (isHeadset(player.getItemBySlot(EquipmentSlot.HEAD))) {
             return true;
+        }
+        if (CuriosCompat.isEquipped(player, HeadsetRules::isHeadset)) {
+            return true; // any Curios slot counts as worn
         }
         return slot == Slot.ANY && player.getInventory().contains(HeadsetRules::isHeadset);
     }
