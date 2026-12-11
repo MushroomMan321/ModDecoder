@@ -334,11 +334,15 @@ like any recipe. The unlock is the advancement `data/moddecoder/advancement/reci
 | `headsetSlot` | `"any"` | `"any"`: anywhere in the inventory, worn included. `"head"`: it must be worn. |
 
 **Curios.** With [Curios](https://www.curseforge.com/minecraft/mc-mods/curios) installed (15.0.0 for 26.1.2), the
-headset also fits Curios' **head** slot. A headset in any Curios slot counts as worn, for `"any"` and for `"head"`.
-The slot comes from the item tag `data/curios/tags/item/head.json`; to move it to another Curios slot, add
-`moddecoder:decoder_headset` to that slot's tag (`curios:necklace`, `curios:charm`...) in a datapack or with
-KubeJS. Items in Curios slots also count for checklists and are listed for the co-pilot. Curios is optional: without
-it nothing changes.
+headset also fits a Curios **head** slot, and a headset in any Curios slot counts as worn, for `"any"` and for
+`"head"`. Items in Curios slots also count for checklists and are listed for the co-pilot. Without Curios nothing
+changes.
+- Curios 15 gives players no slots by itself: a slot exists only when some mod or datapack assigns it. So
+  ModDecoder assigns Curios' `head` slot to players (`data/moddecoder/curios/entities/decoder_headset.json`). If
+  your pack already has a head slot this adds nothing; to remove it, override that file in a datapack.
+- The headset goes in the slot through the item tag `data/curios/tags/item/head.json`. To use another slot, add
+  `moddecoder:decoder_headset` to that slot's tag (`curios:necklace`, `curios:charm`...) in a datapack or with
+  KubeJS, and make sure players have that slot.
 
 - **Per world:** a copy of the file in a world's `serverconfig/` folder (`saves/<world>/serverconfig/` in single
   player, `world/serverconfig/` on a server) overrides it for that world. A modpack can simply ship
@@ -359,7 +363,7 @@ unlock the co-pilot.
 | ModDecoder | ModDecoder, `requireHeadset = true` | "You need a Decoder Headset" until you have one; with `headsetSlot = "head"`, only a worn one counts. | In game: without one, nothing reaches the app and the box says "You need a Decoder Headset"; carried works; with `"head"`, carried shows "You need to wear a Decoder Headset" and worn works. Editing the config on a running server reaches the player at once, and a world's `serverconfig/` copy overrides it. |
 | ModDecoder | ModDecoder | The recipe shows in JEI, REI and RRV. | In game: JEI's recipe screen shows it, and the co-pilot's recipe lookup finds it with JEI, REI, RRV and no viewer. Not crafted by hand in a crafting table. |
 | without ModDecoder | ModDecoder | Refused: the server has an item the client doesn't. | In game: refused with "The server sent registries with unknown keys: ResourceKey[minecraft:item / moddecoder:decoder_headset]". |
-| ModDecoder + Curios | ModDecoder + Curios, `requireHeadset = true` | The headset in Curios' head slot counts as worn; without it, refused. | Not yet tested in game. Offline: the app receives Curios contents and lists them in `/state` and the co-pilot's context; on a dev server with Curios 15.0.0 the mod loads with it and Curios has its `head` slot. |
+| ModDecoder + Curios | ModDecoder + Curios, `requireHeadset = true` | The headset in a Curios slot counts as worn; without it, refused. | In game (2026-12-11, Curios 15.0.0): no headset, refused; headset in the Curios head slot, a typed question reaches the app with `"any"` and with `"head"`; slot emptied again, refused. The app's `/state` lists it: `"curios": {"head": {"moddecoder:decoder_headset": 1}}`. |
 
 ## Recipe viewers
 

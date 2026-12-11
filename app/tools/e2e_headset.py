@@ -369,7 +369,11 @@ def main():
                 results.append({"check": "k4 /state lists the Curios slot", "ok": ok, "curios": st.get("curios"),
                                 "inventory_headset": st.get("inventory", {}).get("moddecoder:decoder_headset")})
                 log("PASS" if ok else "FAIL", "k4 /state curios:", st.get("curios"))
-                c.key("g")  # Curios' own screen
+                # Curios' screen: its key only works while the game window is active, so bring it to the front
+                # first (an Alt tap and SetForegroundWindow, idle-guarded), then press G
+                focused = d.focus(c.hwnd)
+                results.append({"check": "k5 window focused for the Curios key", "ok": focused})
+                c.key("g")
                 time.sleep(1.5)
                 c.shot("k5-curios-screen")
                 c.key("esc")

@@ -23,7 +23,8 @@ For modpacks and servers: an optional, craftable **Decoder Headset**.
 - Server recipe lookups are limited per player (a burst of 60, then 20 a second), so a client can't lag the server.
 - Recipe lookups wait until a world is loaded (on the title screen they used to fail).
 - Curios (optional): the Decoder Headset fits Curios' head slot (item tag `curios:head`, retag it for another
-  slot), and a headset in any Curios slot counts as worn for `requireHeadset`. Items in Curios slots count in the
+  slot), and a headset in any Curios slot counts as worn for `requireHeadset`. ModDecoder gives players Curios'
+  `head` slot (Curios 15 assigns no slots by itself). Items in Curios slots count in the
   inventory the app sees (checklists, tag counts) and are listed by slot (`"curios"` in the inventory push, and in
   the app's `/state`).
 - The inventory sent to the app is no longer cut at 27 different items.

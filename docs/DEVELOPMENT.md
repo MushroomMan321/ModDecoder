@@ -13,7 +13,10 @@ ModDecoder, see the [README](../README.md).
   classes inside their package. All of them build the same JSON through `RecipeJson`. Order: JEI, REI, RRV, then
   the integrated server (single player) or a server with ModDecoder (`moddecoder:recipes_req`/`recipes`).
 - Curios: `CuriosCompat` (always loaded) calls the `curios` package only when `ModList` has `curios`. `-Pcurios`
-  adds Curios 15 to dev runs. The headset's slot is the item tag `data/curios/tags/item/head.json`.
+  adds Curios 15 to dev runs. The headset's slot is the item tag `data/curios/tags/item/head.json`. Curios 15 assigns slots to players only through
+  `data/<ns>/curios/entities/*.json` (or `"entities"` in a slot file): none ship with Curios, so
+  `data/moddecoder/curios/entities/decoder_headset.json` gives players the `head` slot. `/curios replace` says
+  "Replaced slot ..." even when the player has no such slot, so don't trust its message.
 - Dev runs load one viewer: `-Pviewer=jei` (default), `rei`, `rrv` or `none` (also `-Prei`, `-Prrv`, `-PnoJei`).
   `-PquickPlayWorld=<save>` opens a single-player world from `run/client/saves`.
 - Dev worlds: `gradlew runServer` uses `mod/run/server`, and `gradlew runClient -PquickPlay=127.0.0.1:25565` uses
