@@ -343,16 +343,15 @@ like any recipe. The unlock is the advancement `data/moddecoder/advancement/reci
 that gives it. With `requireHeadset = true`, a quest that hands it out (or teaches the recipe) is how players
 unlock the co-pilot.
 
-**Compatibility.** What has been checked so far. Rows marked "not yet tested in game" haven't been tried with a real client; they
-say what NeoForge's code leads us to expect.
+**Compatibility.** Checked in NeoForge 26.1.2 dev clients and dev servers on 2026-12-11 (`app/tools/e2e_headset.py`).
 
 | Client | Server | Expected | Checked |
 |---|---|---|---|
-| ModDecoder | without ModDecoder | Joins, and asking works with no headset. | Not yet tested in game. NeoForge only refuses a client when the server has registry entries the client lacks, not the other way round, and the rules payload is optional. |
-| ModDecoder | ModDecoder, `requireHeadset = false` | Asking works with no headset. | Not yet tested in game. |
-| ModDecoder | ModDecoder, `requireHeadset = true` | "You need a Decoder Headset" until you have one; with `headsetSlot = "head"`, only a worn one counts. | Not yet tested in game. On a dedicated dev server: the config file is created, editing it is picked up live, and a world's `serverconfig/` copy overrides it. |
-| ModDecoder | ModDecoder | The recipe crafts in a crafting table and shows in JEI. | The recipe and its advancement load on a dedicated server (one more recipe and advancement than without the mod). Crafting and JEI not yet tested in game. |
-| without ModDecoder | ModDecoder | Refused: the server has an item the client doesn't. NeoForge's message for this is "The server sent registries with unknown keys: ..." | Not yet tested in game. |
+| ModDecoder | without ModDecoder | Joins, and asking works with no headset. | In game: joins; a typed question and push-to-talk both reach the app. |
+| ModDecoder | ModDecoder, `requireHeadset = false` | Asking works with no headset. | In game: typed question and push-to-talk work with an empty inventory. |
+| ModDecoder | ModDecoder, `requireHeadset = true` | "You need a Decoder Headset" until you have one; with `headsetSlot = "head"`, only a worn one counts. | In game: without one, nothing reaches the app and the box says "You need a Decoder Headset"; carried works; with `"head"`, carried shows "You need to wear a Decoder Headset" and worn works. Editing the config on a running server reaches the player at once, and a world's `serverconfig/` copy overrides it. |
+| ModDecoder | ModDecoder | The recipe shows in JEI, REI and RRV. | In game: JEI's recipe screen shows it, and the co-pilot's recipe lookup finds it with JEI, REI, RRV and no viewer. Not crafted by hand in a crafting table. |
+| without ModDecoder | ModDecoder | Refused: the server has an item the client doesn't. | In game: refused with "The server sent registries with unknown keys: ResourceKey[minecraft:item / moddecoder:decoder_headset]". |
 
 ## Recipe viewers
 
@@ -373,12 +372,12 @@ inputs are then marked "partial". Operators can see what the fallback gives with
 | Recipe viewer | Recipe lookups | Checked |
 |---|---|---|
 | JEI 29.53 | Yes, every category, tags as JEI shows them | In game (0.1.0, step 2) |
-| REI 26.1.819 | Yes, every category. REI doesn't keep a slot's tag, so a slot is shown as a tag only when its items are exactly that tag's. | Builds against REI's API. Not yet tested in game. |
-| RRV 9.0.3 | Yes, through RRV's client recipe cache (it has no public lookup API, so this may break with RRV updates). Slots show their tag when RRV knows it. | Builds against RRV. Not yet tested in game. |
+| REI 26.1.819 | Yes, every category. REI doesn't keep a slot's tag, so a slot is shown as a tag only when its items are exactly that tag's (in practice its slots come out as items: "4 minecraft:cobblestone", not the tag). On 26.1 REI makes NeoForge show an "@OnlyIn" warning screen at start; press "Proceed to main menu". | In game: piston, iron ingot (crafting, smelting), the Decoder Headset. |
+| RRV 9.0.3 | Yes, through RRV's client recipe cache (it has no public lookup API, so this may break with RRV updates). Slots show their tag when RRV knows it. | In game: piston, iron ingot (crafting, smelting), the Decoder Headset, with tags. |
 | EMI | No: EMI has no release for 26.1 yet. | |
-| None, single player | The world's own recipes | The same code checked on a dedicated server (below). Not yet tested in game. |
-| None, server with ModDecoder | The server's recipes, over the mod's optional network messages | Server side checked on a dedicated dev server with `/moddecoder_recipes`: piston, iron ingot (crafting, smelting, blasting), stone bricks (crafting, stonecutting), netherite sword (smithing), the Decoder Headset. The client side is not yet tested in game. |
-| None, server without ModDecoder | None ("no recipe viewer"), as before | Not yet tested in game |
+| None, single player | The world's own recipes | In game: piston, iron ingot (crafting, blasting, smelting), the Decoder Headset. |
+| None, server with ModDecoder | The server's recipes, over the mod's optional network messages | Server side checked on a dedicated dev server with `/moddecoder_recipes`: piston, iron ingot (crafting, smelting, blasting), stone bricks (crafting, stonecutting), netherite sword (smithing), the Decoder Headset. In game: the same three items through a client. |
+| None, server without ModDecoder | None ("no recipe viewer"), as before | In game: answers "no recipe viewer (JEI, REI or RRV), and the server doesn't have ModDecoder". |
 
 ## Privacy
 

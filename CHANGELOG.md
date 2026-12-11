@@ -20,6 +20,16 @@ For modpacks and servers: an optional, craftable **Decoder Headset**.
   server's recipes (optional `moddecoder:recipes_req` / `moddecoder:recipes` messages). Vanilla recipe types come
   out exactly; other mods' types, when found, are marked "partial". EMI has no 26.1 release yet.
 - New operator command `/moddecoder_recipes <item>`: what the no-viewer fallback gives for an item.
+- Server recipe lookups are limited per player (a burst of 60, then 20 a second), so a client can't lag the server.
+- Recipe lookups wait until a world is loaded (on the title screen they used to fail).
+
+App:
+- When the mic hears nothing, the answer box says so ("Your mic is silent..." or "Didn't catch any words...")
+  instead of vanishing, and the log names the mic in use and the others at start.
+- "Save that as a note" in any wording pins a note (the model writes `@@CHECKLIST {"note": "..."}`).
+- The voice starts about 2 s sooner: the default Edge voice is now `en-US-JennyNeural` ("Multilingual" voices take
+  about 2 s longer per new sentence; the app logs a hint if you use one), and letting go of the key no longer
+  waits for the live transcript.
 
 ## 0.1.0 (unreleased)
 
